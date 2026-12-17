@@ -51,9 +51,9 @@ type natsConnection interface {
 	Close()
 }
 
-// Runtime owns the filter's ConsumerManager and NATS connection so process
-// shutdown and readiness reflect the data plane rather than only the controller
-// work queue.
+// Runtime owns the ConsumerManager and NATS connection. The manager owns the
+// subscriptions and dispatches. Runtime coordinates shutdown callers, draining
+// the manager once before draining or closing NATS.
 type Runtime struct {
 	signalCtx context.Context
 	// stopping is set by the first Shutdown call, which starts runShutdown.
@@ -139,8 +139,9 @@ func (r *Runtime) LivenessHandler() http.HandlerFunc {
 	}
 }
 
-// Shutdown is idempotent. The first caller starts shutdown; all callers wait
-// for that same result or their own context deadline.
+// Shutdown is idempotent. The first caller starts shutdown and its context
+// controls the shared shutdown deadline. All callers wait for that same result
+// or their own context deadline; later callers cannot extend the shutdown.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	if r.stopping.CompareAndSwap(false, true) {
 		go r.runShutdown(ctx)

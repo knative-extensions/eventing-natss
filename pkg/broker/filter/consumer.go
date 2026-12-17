@@ -142,9 +142,6 @@ type ConsumerManager struct {
 	mu         sync.RWMutex
 	// shutdownStarted is closed under mu when Shutdown or Close begins.
 	shutdownStarted chan struct{}
-	shutdownDone    chan struct{}
-	// shutdownErr is written before shutdownDone is closed and only read after it.
-	shutdownErr error
 }
 
 type pullSubscription interface {
@@ -275,7 +272,6 @@ func NewConsumerManager(ctx context.Context, conn *nats.Conn, js nats.JetStreamC
 		subscriptions:         make(map[string]*TriggerSubscription),
 		operations:            make(map[string]chan struct{}),
 		shutdownStarted:       make(chan struct{}),
-		shutdownDone:          make(chan struct{}),
 	}
 
 	// Observable gauge: in-flight dispatches per trigger. len(sem) is the
@@ -769,7 +765,8 @@ func (sub *TriggerSubscription) finalize() error {
 }
 
 // Close cancels the run context, interrupting every fetch loop and dispatch
-// immediately, then waits for them before tearing resources down.
+// immediately, then calls the single-use Shutdown operation. Production callers
+// should use Runtime.Shutdown to coordinate draining and NATS cleanup.
 func (m *ConsumerManager) Close() error {
 	m.cancel()
 	return m.Shutdown(context.Background())
@@ -778,27 +775,21 @@ func (m *ConsumerManager) Close() error {
 // Shutdown stops fetching new messages, lets each in-progress pull request
 // run to its deadline and dispatches what it returns, gives in-flight
 // dispatches the supplied deadline to finish, and only cancels dispatches and
-// pull requests during the final forcedDispatchGracePeriod. It is safe to call
-// concurrently or repeatedly.
+// pull requests during the final forcedDispatchGracePeriod. Runtime owns this
+// single-use operation and coordinates concurrent callers. Subsequent calls
+// return ErrConsumerManagerClosed, even if cleanup is still running.
 func (m *ConsumerManager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
 	if m.closingLocked() {
 		m.mu.Unlock()
-		select {
-		case <-m.shutdownDone:
-			return m.shutdownErr
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return ErrConsumerManagerClosed
 	}
 	close(m.shutdownStarted)
 	subscriptions := slices.Collect(maps.Values(m.subscriptions))
 	operations := slices.Collect(maps.Values(m.operations))
 	m.mu.Unlock()
 
-	m.shutdownErr = m.shutdown(ctx, subscriptions, operations)
-	close(m.shutdownDone)
-	return m.shutdownErr
+	return m.shutdown(ctx, subscriptions, operations)
 }
 
 func (m *ConsumerManager) shutdown(ctx context.Context, subscriptions []*TriggerSubscription, operations []chan struct{}) error {
@@ -823,7 +814,12 @@ func (m *ConsumerManager) shutdown(ctx context.Context, subscriptions []*Trigger
 		for _, done := range operations {
 			<-done
 		}
-		finalized <- m.finalizeSubscriptions(subscriptions)
+		err := m.finalizeSubscriptions(subscriptions)
+		if err != nil {
+			m.logger.Warnw("failed to clean up consumer subscriptions", zap.Error(err))
+		}
+		// Buffered so this goroutine can finish even after the caller times out.
+		finalized <- err
 	}()
 
 	// Reserve a short interval at the end of the deadline for cancel-aware HTTP
@@ -831,30 +827,21 @@ func (m *ConsumerManager) shutdown(ctx context.Context, subscriptions []*Trigger
 	// natural drain and never aborts a dispatch.
 	forceCtx, cancelForce := reserveDeadline(ctx, forcedDispatchGracePeriod)
 	defer cancelForce()
-	select {
-	case err := <-finalized:
-		return err
-	case <-forceCtx.Done():
-	}
-
-	// The run context parents every dispatch context, so canceling it cancels
-	// dispatches and interrupts any Fetch still running; its fetch loop then
-	// NAKs the messages it returns.
-	m.cancel()
-	select {
-	case err := <-finalized:
-		return err
-	case <-ctx.Done():
-	}
-
-	// Return the caller's deadline error while the waiter keeps ownership of
-	// the remaining work.
-	go func() {
-		if err := <-finalized; err != nil {
-			m.logger.Warnw("failed to finish asynchronous consumer cleanup", zap.Error(err))
+	forceDone := forceCtx.Done()
+	for {
+		select {
+		case err := <-finalized:
+			return err
+		case <-forceDone:
+			// Cancel dispatches and any active Fetch once, then allow the
+			// remaining grace period for their cleanup.
+			m.cancel()
+			forceDone = nil
+		case <-ctx.Done():
+			// The finalizer retains ownership of work that outlives the deadline.
+			return ctx.Err()
 		}
-	}()
-	return ctx.Err()
+	}
 }
 
 func (m *ConsumerManager) finalizeSubscriptions(subscriptions []*TriggerSubscription) error {
