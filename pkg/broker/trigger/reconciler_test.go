@@ -32,6 +32,7 @@ import (
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
 	logtesting "knative.dev/pkg/logging/testing"
+	"knative.dev/pkg/resolver"
 
 	eventingduckv1 "knative.dev/eventing/pkg/apis/duck/v1"
 	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
@@ -648,20 +649,48 @@ func TestReconcileConsumer_UpdateExisting(t *testing.T) {
 	}
 }
 
-func TestReconcileConsumer_UpdateFailed(t *testing.T) {
+func TestReconcileKind_ConsumerUpdateFailureAndRecovery(t *testing.T) {
 	ctx := testContextWithRecorder(t)
 	js := newMockJetStreamContext()
 	broker := newReadyBroker(testNamespace, testBrokerName)
-	streamName := "KN_BROKER_TEST_NAMESPACE__TEST_BROKER"
-	consumerName := "KN_TRIGGER_TESTTRIGGERUID12345"
-	js.addConsumerInfo(streamName, consumerName)
-	js.setUpdateConsumerError(errors.New("consumer update rejected"))
-
-	r := newReconcilerForTest(newFakeBrokerLister(), js)
+	broker.Status.Conditions = []apis.Condition{{
+		Type:   apis.ConditionReady,
+		Status: corev1.ConditionTrue,
+	}}
+	brokers := newFakeBrokerLister()
+	brokers.addBroker(broker)
+	r := newReconcilerForTest(brokers, js)
+	r.uriResolver = &resolver.URIResolver{} // The subscriber uses a direct URI.
 	trigger := newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com")
 
-	if err := r.reconcileConsumer(ctx, trigger, broker); err == nil {
-		t.Error("reconcileConsumer() returned nil, want error when the consumer update is rejected")
+	// Establish readiness before testing an update to the existing consumer.
+	if err := r.ReconcileKind(ctx, trigger); err != nil {
+		t.Fatalf("initial ReconcileKind() error: %v", err)
+	}
+	if !trigger.Status.IsReady() {
+		t.Fatal("Trigger is not ready after initial reconciliation")
+	}
+
+	updateErr := errors.New("consumer update rejected")
+	js.setUpdateConsumerError(updateErr)
+	if err := r.ReconcileKind(ctx, trigger); !errors.Is(err, updateErr) {
+		t.Fatalf("ReconcileKind() error = %v, want wrapped update error", err)
+	}
+	condition := trigger.Status.GetCondition(eventingv1.TriggerConditionSubscribed)
+	if condition == nil || condition.Status != corev1.ConditionFalse || condition.Reason != "ConsumerFailed" {
+		t.Fatalf("unexpected subscription condition: %+v", condition)
+	}
+	if trigger.Status.IsReady() {
+		t.Fatal("Trigger remained ready after consumer update failed")
+	}
+
+	// A successful retry must clear the failure and restore readiness.
+	js.setUpdateConsumerError(nil)
+	if err := r.ReconcileKind(ctx, trigger); err != nil {
+		t.Fatalf("retry ReconcileKind() error: %v", err)
+	}
+	if !trigger.Status.IsReady() {
+		t.Fatal("Trigger did not become ready after a successful retry")
 	}
 }
 
