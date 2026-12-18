@@ -2,59 +2,24 @@
 # Do not modify this file, instead modify peribolos/knative-extensions.yaml
 
 aliases:
-  autoscaler-keda-approvers:
-  - skonto
-  backstage-plugins-reviewers:
-  - Leo6Leo
-  - aliok
-  - cali0707
-  - pierDipi
-  backstage-plugins-writers:
-  - Leo6Leo
-  - aliok
-  - cali0707
-  - pierDipi
   client-wg-leads:
   - dsimansk
   client-writers:
   - dsimansk
-  discovery-approvers:
-  - lberk
-  eventing-autoscaler-keda-approvers: []
-  eventing-awssqs-approvers:
-  - lberk
-  - matzew
   eventing-ceph-approvers:
-  - lberk
-  - matzew
-  eventing-couchdb-approvers:
-  - lberk
   - matzew
   eventing-github-approvers:
-  - lberk
   - matzew
   eventing-gitlab-approvers:
-  - lberk
   - matzew
-  eventing-kafka-approvers:
-  - aliok
-  - lberk
-  - matzew
-  - pierDipi
   eventing-kafka-broker-approvers:
   - aliok
   - matzew
-  - pierDipi
   eventing-kafka-broker-reviewers:
   - Leo6Leo
   - cali0707
-  eventing-kafka-writers: []
   eventing-natss-approvers:
   - astelmashenko
-  - dan-j
-  eventing-prometheus-approvers:
-  - lberk
-  - matzew
   eventing-rabbitmq-approvers:
   - deadtrickster
   eventing-redis-approvers:
@@ -65,20 +30,11 @@ aliases:
   - creydr
   eventing-wg-leads:
   - creydr
-  - pierDipi
   eventing-writers:
   - Leo6Leo
   - aliok
   - cali0707
   - creydr
-  - matzew
-  - pierDipi
-  func-tastic-approvers:
-  - lkingland
-  - matejvasek
-  functastic-writers:
-  - lkingland
-  - matejvasek
   - matzew
   function-runtime-approvers:
   - gauron99
@@ -102,14 +58,8 @@ aliases:
   kn-plugin-quickstart-approvers:
   - dsimansk
   - psschwei
-  kn-plugin-sample-approvers:
-  - dsimansk
-  kn-plugin-service-log-approvers:
-  - dsimansk
   kn-plugin-source-kafka-approvers:
   - dsimansk
-  kn-plugin-source-kamelet-approvers:
-  - christophd
   knative-admin:
   - aliok
   - arsenetar
@@ -162,8 +112,6 @@ aliases:
   productivity-writers:
   - cardil
   - upodroid
-  security-guard-approvers:
-  - davidhadas
   security-wg-leads:
   - davidhadas
   - evankanderson
@@ -174,8 +122,6 @@ aliases:
   - dsimansk
   - skonto
   serving-reviewers:
-  - skonto
-  serving-triage:
   - skonto
   serving-wg-leads:
   - dprotaso
@@ -190,17 +136,11 @@ aliases:
   - evankanderson
   - matzew
   ux-approvers:
-  - ankitajana21
   - prajjwalyd
   ux-wg-leads:
   - Leo6Leo
   - cali0707
-  - mmejia02
-  - zainabhusain227
   ux-writers:
   - Leo6Leo
-  - ankitajana21
   - cali0707
-  - mmejia02
   - prajjwalyd
-  - zainabhusain227
