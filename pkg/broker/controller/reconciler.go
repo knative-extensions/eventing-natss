@@ -268,10 +268,9 @@ func (r *Reconciler) reconcileStream(ctx context.Context, b *eventingv1.Broker, 
 		return nil
 	}
 
-	// The stream exists, so update it in place instead of recreating it. Always
-	// update: the server fills defaults into the stored config (for example 0
-	// becomes -1), so the desired config cannot be compared with existing.Config
-	// beforehand. Compare the stored config before and after instead.
+	// Update in place and let JetStream normalize defaults rather than duplicating
+	// its defaulting rules here. Compare the stored configs before and after the
+	// update so unchanged reconciliations don't emit update events.
 	updated, err := r.js.UpdateStream(streamConfig)
 	if err != nil {
 		logger.Errorw("Failed to update JetStream stream", zap.Error(err), zap.String("stream", streamName))
