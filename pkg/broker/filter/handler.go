@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -37,11 +38,13 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	otelsemconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 
 	duckv1 "knative.dev/pkg/apis/duck/v1"
 	"knative.dev/pkg/logging"
+	"knative.dev/pkg/observability/semconv"
 
 	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
 	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
@@ -357,10 +360,11 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	lastTry := retryNumber > maxRetries
 
 	// Dispatch the message to trigger's destination
+	subscriberRetry, attempt := h.startDispatchAttempt(ctx, config.noRetryConfig)
 	dispatchInfo, err := h.dispatcher.SendEvent(ctx, *event, config.subscriber,
 		kncloudevents.WithHeader(additionalHeaders),
 		kncloudevents.WithTransformers(&te),
-		kncloudevents.WithRetryConfig(config.noRetryConfig),
+		kncloudevents.WithRetryConfig(subscriberRetry),
 	)
 
 	// Record HTTP wall time with low-cardinality labels. Duration is left at
@@ -369,7 +373,6 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	if h.dispatchDuration != nil && dispatchInfo != nil && dispatchInfo.Duration >= 0 {
 		h.dispatchDuration.Record(ctx, dispatchInfo.Duration.Seconds(), h.metricAttrs)
 	}
-	h.recordSubscriberAttempt(ctx, dispatchInfo, err)
 
 	// A canceled subscriber request is left pending for redelivery. A request
 	// timeout is a failed try and follows the same path as other failures.
@@ -404,6 +407,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	// Handle ack/nack/term based on result
 	switch {
 	case protocol.IsACK(result):
+		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberSuccess, err)
 		span.SetAttributes(attribute.String("nats.result", "ack"))
 		// If the subscriber returned a CloudEvent response, forward it to broker ingress for re-routing.
 		if config.brokerIngressURL != nil {
@@ -428,21 +432,14 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 			logger.Errorw("failed to ack message", zap.Error(err))
 		}
 	case protocol.IsNACK(result):
+		result := deliveryResultSubscriberRetry
+		if errors.Is(err, context.DeadlineExceeded) {
+			result = deliveryResultSubscriberTimeout
+		}
+		h.recordDispatchAttempt(ctx, attempt, result, err)
 		if lastTry {
 			if config.deadLetterSink != nil {
-				// Send to dead letter sink
-				dlsDispatchInfo, dlsErr := h.dispatcher.SendEvent(ctx, *event, *config.deadLetterSink,
-					kncloudevents.WithRetryConfig(&defaultRetry),
-					kncloudevents.WithHeader(additionalHeaders),
-					kncloudevents.WithTransformers(&te),
-				)
-				h.recordDeadLetterAttempt(ctx, dlsDispatchInfo, dlsErr)
-				if dlsErr != nil {
-					logger.Errorw("failed to send to dead letter sink",
-						zap.Error(dlsErr),
-						zap.Int("response_code", dlsDispatchInfo.ResponseCode),
-					)
-				}
+				h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
 				span.SetAttributes(attribute.String("nats.result", "ack_after_dls"))
 			} else {
 				span.SetAttributes(attribute.String("nats.result", "ack_retries_exhausted"))
@@ -467,20 +464,9 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	default:
 		// Non-retriable response: retrying cannot succeed, so dead-letter the
 		// event right away (if configured) and terminate the message.
+		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberPermanent, err)
 		if config.deadLetterSink != nil {
-			// Send to dead letter sink
-			dlsDispatchInfo, dlsErr := h.dispatcher.SendEvent(ctx, *event, *config.deadLetterSink,
-				kncloudevents.WithRetryConfig(&defaultRetry),
-				kncloudevents.WithHeader(additionalHeaders),
-				kncloudevents.WithTransformers(&te),
-			)
-			h.recordDeadLetterAttempt(ctx, dlsDispatchInfo, dlsErr)
-			if dlsErr != nil {
-				logger.Errorw("failed to send to dead letter sink",
-					zap.Error(dlsErr),
-					zap.Int("response_code", dlsDispatchInfo.ResponseCode),
-				)
-			}
+			h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
 			span.SetAttributes(attribute.String("nats.result", "term_after_dls"))
 		} else {
 			span.SetAttributes(attribute.String("nats.result", "term"))
@@ -494,7 +480,25 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 	return dispatchInfo, err
 }
 
-// Values of the delivery.result attribute of the dispatch attempts counter.
+func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudevents.Event, sink duckv1.Addressable, headers http.Header, te *TypeExtractorTransformer) {
+	retry, attempt := h.startDispatchAttempt(ctx, &defaultRetry)
+	info, err := h.dispatcher.SendEvent(ctx, event, sink,
+		kncloudevents.WithRetryConfig(retry),
+		kncloudevents.WithHeader(headers),
+		kncloudevents.WithTransformers(te),
+	)
+	result := deliveryResultDeadLetterSuccess
+	if err != nil {
+		result = deliveryResultDeadLetterFailure
+		logging.FromContext(ctx).Errorw("failed to send to dead letter sink",
+			zap.Error(err),
+			zap.Int("response_code", info.ResponseCode),
+		)
+	}
+	h.recordDispatchAttempt(ctx, attempt, result, err)
+}
+
+// Values of the kn.eventing.delivery.result attribute of the dispatch attempts counter.
 const (
 	deliveryResultSubscriberSuccess   = "subscriber_success"
 	deliveryResultSubscriberRetry     = "subscriber_retry"
@@ -504,57 +508,67 @@ const (
 	deliveryResultDeadLetterFailure   = "dead_letter_failure"
 )
 
-// recordDispatchAttempt counts one subscriber or dead letter sink delivery.
-// statusCode is 0 when the subscriber did not respond before the dispatch
-// deadline, and -1 (kncloudevents.NoResponse) when the request could not be
-// sent.
-func (h *TriggerHandler) recordDispatchAttempt(ctx context.Context, statusCode int, result string) {
-	// Skip building the attribute set when metrics are disabled; the default
-	// Knative metrics configuration installs a no-op meter provider.
+type dispatchAttempt struct {
+	statusCode      int
+	transportFailed bool
+}
+
+// The dispatcher can replace a transport or body read error with a synthetic
+// 500. Observe the actual response in CheckRetry before that conversion.
+func (h *TriggerHandler) startDispatchAttempt(ctx context.Context, retry *kncloudevents.RetryConfig) (*kncloudevents.RetryConfig, *dispatchAttempt) {
 	if h.dispatchAttempts == nil || !h.dispatchAttempts.Enabled(ctx) {
+		return retry, nil
+	}
+
+	// Each concurrent delivery needs its own callbacks and response state.
+	cfg := kncloudevents.NoRetries()
+	if retry != nil {
+		cfg = *retry
+	}
+	attempt := &dispatchAttempt{}
+	checkRetry := cfg.CheckRetry
+	cfg.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
+		if resp != nil {
+			attempt.statusCode = resp.StatusCode
+		}
+		attempt.transportFailed = err != nil
+		return checkRetry(ctx, resp, err)
+	}
+	if cfg.RetryMax > 0 {
+		backoff := cfg.Backoff
+		cfg.Backoff = func(n int, resp *http.Response) time.Duration {
+			// A cancellation during backoff must not report the previous response.
+			*attempt = dispatchAttempt{}
+			return backoff(n, resp)
+		}
+	}
+	return &cfg, attempt
+}
+
+func (h *TriggerHandler) recordDispatchAttempt(ctx context.Context, attempt *dispatchAttempt, result string, err error) {
+	if attempt == nil {
 		return
 	}
-	h.dispatchAttempts.Add(ctx, 1, h.metricAttrs, metric.WithAttributes(
-		attribute.Int("http.response.status_code", statusCode),
-		attribute.String("delivery.result", result),
-	))
-}
-
-func (h *TriggerHandler) recordDeadLetterAttempt(ctx context.Context, info *kncloudevents.DispatchInfo, err error) {
-	statusCode := 0
-	if info != nil {
-		statusCode = info.ResponseCode
+	attrs := make([]attribute.KeyValue, 0, 3)
+	attrs = append(attrs, attribute.String("kn.eventing.delivery.result", result))
+	if attempt.statusCode > 0 {
+		attrs = append(attrs, semconv.HTTPResponseStatusCode(attempt.statusCode))
 	}
-	result := deliveryResultDeadLetterSuccess
 	if err != nil {
-		result = deliveryResultDeadLetterFailure
+		errorType := "request_error"
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			errorType = "timeout"
+		case errors.Is(err, context.Canceled):
+			errorType = "canceled"
+		case attempt.statusCode > 0:
+			errorType = strconv.Itoa(attempt.statusCode)
+		case attempt.transportFailed:
+			errorType = "connection_error"
+		}
+		attrs = append(attrs, otelsemconv.ErrorTypeKey.String(errorType))
 	}
-	h.recordDispatchAttempt(ctx, statusCode, result)
-}
-
-// recordSubscriberAttempt counts a subscriber request by its outcome. A
-// dispatch cancelled by shutdown is not a delivery outcome and is not counted.
-func (h *TriggerHandler) recordSubscriberAttempt(ctx context.Context, info *kncloudevents.DispatchInfo, err error) {
-	switch {
-	case errors.Is(err, context.Canceled):
-	case errors.Is(err, context.DeadlineExceeded):
-		h.recordDispatchAttempt(ctx, 0, deliveryResultSubscriberTimeout)
-	default:
-		h.recordDispatchAttempt(ctx, info.ResponseCode, subscriberDeliveryResult(determineNatsResult(info.ResponseCode, err)))
-	}
-}
-
-// subscriberDeliveryResult maps the ack decision for a subscriber response to
-// its delivery.result value.
-func subscriberDeliveryResult(result protocol.Result) string {
-	switch {
-	case protocol.IsACK(result):
-		return deliveryResultSubscriberSuccess
-	case protocol.IsNACK(result):
-		return deliveryResultSubscriberRetry
-	default:
-		return deliveryResultSubscriberPermanent
-	}
+	h.dispatchAttempts.Add(ctx, 1, h.metricAttrs, metric.WithAttributes(attrs...))
 }
 
 func eventProcessingDeadlineExceeded(err error) bool {

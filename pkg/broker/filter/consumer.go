@@ -263,6 +263,7 @@ func NewConsumerManager(ctx context.Context, conn *nats.Conn, js nats.JetStreamC
 	dispatchAttempts, err := meter.Int64Counter(
 		dispatchAttemptsMetric,
 		metric.WithDescription("Subscriber and dead letter sink deliveries by delivery result"),
+		metric.WithUnit("{attempt}"),
 	)
 	if err != nil {
 		logger.Warnw("failed to create dispatch attempts counter; metric will be skipped", zap.Error(err))

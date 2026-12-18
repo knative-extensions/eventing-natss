@@ -116,24 +116,30 @@ Access NatssChannel controller metrics
 
 ## Broker filter delivery attempts
 
-The Broker filter exports `kn.eventing.broker.filter.dispatch.attempts`, which
-the Prometheus exporter exposes as
-`kn_eventing_broker_filter_dispatch_attempts_total`. It counts each delivery
-attempt to a subscriber and each delivery to a dead letter sink. A dead letter
-delivery counts once, after the filter's own retries of the dead letter
-request.
+Use `kn.eventing.broker.filter.dispatch.attempts` (unit `{attempt}`) to track
+delivery failures by Trigger. Prometheus exposes the counter as
+`kn_eventing_broker_filter_dispatch_attempts_total`.
+
+Each subscriber attempt counts separately, including JetStream redeliveries.
+The filter skips subscriber requests canceled during shutdown. A dead letter
+delivery counts once, using the final outcome after any internal retries.
 
 | Label | Value |
 |-------|-------|
 | `kn_trigger_namespace`, `kn_trigger_name` | The Trigger that sent the request |
-| `http_response_status_code` | The response status code. `0` when the subscriber did not respond before the delivery deadline, and `-1` when the request could not be sent. The Knative dispatcher reports a request that failed without a response, such as a connection error, as `500` |
-| `delivery_result` | `subscriber_success`, `subscriber_retry`, `subscriber_permanent`, `subscriber_timeout`, `dead_letter_success`, or `dead_letter_failure`. A subscriber request cancelled because the filter is stopping is not counted |
+| `kn_eventing_delivery_result` | `subscriber_success`, `subscriber_retry`, `subscriber_permanent`, `subscriber_timeout`, `dead_letter_success`, or `dead_letter_failure` |
+| `http_response_status_code` | The HTTP status received from the subscriber or dead letter sink. Omitted when no response was received |
+| `error_type` | The HTTP error code as a string (for example, `503`), `timeout`, `connection_error`, `request_error` (request setup failed), or `canceled` (dead letter delivery canceled). Omitted on success |
 
-For example, this query shows the dead letter requests that failed in the last
-five minutes:
+An HTTP 408 response has `http_response_status_code="408"` and
+`error_type="408"`. If the deadline expires before a response arrives,
+the filter records `error_type="timeout"` and omits `http_response_status_code`.
+
+This query groups failed dead letter deliveries by Trigger and cause over
+the last five minutes.
 
 ```promql
-sum by (kn_trigger_namespace, kn_trigger_name, http_response_status_code) (
-  increase(kn_eventing_broker_filter_dispatch_attempts_total{delivery_result="dead_letter_failure"}[5m])
+sum by (kn_trigger_namespace, kn_trigger_name, error_type) (
+  increase(kn_eventing_broker_filter_dispatch_attempts_total{kn_eventing_delivery_result="dead_letter_failure"}[5m])
 )
 ```
