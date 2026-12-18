@@ -299,17 +299,16 @@ func (r *Reconciler) buildConsumerConfig(trigger *eventingv1.Trigger, broker *ev
 	// Default delivery configuration
 	maxDeliver := 3
 
-	// Apply effective delivery: trigger spec overrides broker spec field-by-field.
-	if delivery := brokerutils.EffectiveDelivery(trigger, broker); delivery != nil {
-		if delivery.Retry != nil {
-			maxDeliver = int(*delivery.Retry) + 1
-		}
+	// A configured trigger delivery spec takes precedence over the broker's.
+	delivery := brokerutils.EffectiveDelivery(trigger, broker)
+	if delivery != nil && delivery.Retry != nil {
+		maxDeliver = int(*delivery.Retry) + 1
 	}
 
 	// The delivery timeout bounds each request to the subscriber. AckWait is
 	// longer, so JetStream redelivers only a message that the filter did not
 	// settle, for example because the filter stopped.
-	ackWait := brokerutils.ConsumerAckWait(brokerutils.DeliveryTimeout(brokerutils.EffectiveDelivery(trigger, broker)))
+	ackWait := brokerutils.ConsumerAckWait(brokerutils.DeliveryTimeout(delivery))
 
 	// Pull consumer configuration (no DeliverSubject or DeliverGroup)
 	return &nats.ConsumerConfig{

@@ -187,8 +187,9 @@ func (r *FilterReconciler) ReconcileTrigger(ctx context.Context, trigger *eventi
 	}
 
 	// Build retry config from the effective delivery spec (trigger overrides broker).
+	delivery := brokerutils.EffectiveDelivery(trigger, broker)
 	var retryConfig *kncloudevents.RetryConfig
-	if delivery := brokerutils.EffectiveDelivery(trigger, broker); delivery != nil {
+	if delivery != nil {
 		config, err := kncloudevents.RetryConfigFromDeliverySpec(*delivery)
 		if err != nil {
 			logger.Warnw("failed to build retry config from delivery spec", zap.Error(err))
@@ -200,7 +201,7 @@ func (r *FilterReconciler) ReconcileTrigger(ctx context.Context, trigger *eventi
 	// Build no-retry config (JetStream handles retries via redelivery). Each
 	// request times out after the delivery timeout, which the Trigger
 	// reconciler keeps shorter than the consumer's AckWait.
-	requestTimeout := brokerutils.DeliveryTimeout(brokerutils.EffectiveDelivery(trigger, broker))
+	requestTimeout := brokerutils.DeliveryTimeout(delivery)
 	var noRetryConfig = kncloudevents.RetryConfig{
 		RetryMax: 0,
 		CheckRetry: func(ctx context.Context, resp *http.Response, err error) (bool, error) {

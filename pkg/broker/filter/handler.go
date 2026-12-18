@@ -367,7 +367,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 
 	// A canceled subscriber request is left pending for redelivery. A request
 	// timeout is a failed try and follows the same path as other failures.
-	if dispatchCanceled(err) {
+	if errors.Is(err, context.Canceled) {
 		return dispatchInfo, err
 	}
 
@@ -526,10 +526,6 @@ func determineNatsResult(responseCode int, err error) protocol.Result {
 		}
 	}
 	return result
-}
-
-func dispatchCanceled(err error) bool {
-	return errors.Is(err, context.Canceled)
 }
 
 // settleContext preserves tracing and logging while allowing reply forwarding,

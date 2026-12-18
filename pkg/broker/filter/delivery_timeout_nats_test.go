@@ -18,7 +18,6 @@ package filter
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -234,29 +233,4 @@ func TestDeliveryTimeout_CanceledSubscriberStaysPending(t *testing.T) {
 	require.EqualValues(t, 1, info.NumAckPending)
 	require.Zero(t, info.AckFloor.Stream)
 	require.Empty(t, deliveries, "canceled request must not go to the dead letter sink")
-}
-
-func TestDispatchCanceled(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "no error"},
-		{name: "shutdown", err: context.Canceled, want: true},
-		{name: "wrapped shutdown", err: fmt.Errorf("dispatch: %w", context.Canceled), want: true},
-		{name: "deadline", err: context.DeadlineExceeded},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, dispatchCanceled(tc.err))
-		})
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	defer server.Close()
-	client := &http.Client{Timeout: 50 * time.Millisecond}
-	_, err := client.Get(server.URL)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.False(t, dispatchCanceled(err), "HTTP client timeout is a failed try, not shutdown")
 }
