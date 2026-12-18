@@ -65,14 +65,14 @@ func TestReconcileTrigger_RequestTimeout(t *testing.T) {
 			brokerLister := newFakeBrokerLister()
 			brokerLister.addBroker(broker)
 			existingHandler := newTestHandler(t, ctx, "http://subscriber.example.com", "")
-			cm := &ConsumerManager{
+			cm := withLifecycleState(&ConsumerManager{
 				logger: logging.FromContext(ctx),
 				ctx:    ctx,
 				js:     &fakeJetStream{consumerInfoErr: fmt.Errorf("should not be called")},
 				subscriptions: map[string]*TriggerSubscription{
 					triggerUID: {trigger: trigger, handler: existingHandler},
 				},
-			}
+			})
 			r := &FilterReconciler{
 				logger:          logging.FromContext(ctx),
 				brokerLister:    brokerLister,
