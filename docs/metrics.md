@@ -113,3 +113,33 @@ EOF
 
 Access NatssChannel controller metrics
 [http://localhost:9091/metrics](http://localhost:9091/metrics).
+
+## Broker filter delivery attempts
+
+Use `kn.eventing.broker.filter.dispatch.attempts` (unit `{attempt}`) to track
+delivery failures by Trigger. Prometheus exposes the counter as
+`kn_eventing_broker_filter_dispatch_attempts_total`.
+
+Each subscriber attempt counts separately, including JetStream redeliveries.
+The filter skips subscriber requests canceled during shutdown. A dead letter
+delivery counts once, using the final outcome after any internal retries.
+
+| Label | Value |
+|-------|-------|
+| `kn_trigger_namespace`, `kn_trigger_name` | The Trigger that sent the request |
+| `kn_eventing_delivery_result` | `subscriber_success`, `subscriber_retry`, `subscriber_permanent`, `subscriber_timeout`, `dead_letter_success`, or `dead_letter_failure` |
+| `http_response_status_code` | The HTTP status received from the subscriber or dead letter sink. Omitted when no response was received |
+| `error_type` | The HTTP error code as a string (for example, `503`), `timeout`, `connection_error`, `request_error` (request setup failed), or `canceled` (dead letter delivery canceled). Omitted on success |
+
+An HTTP 408 response has `http_response_status_code="408"` and
+`error_type="408"`. If the deadline expires before a response arrives,
+the filter records `error_type="timeout"` and omits `http_response_status_code`.
+
+This query groups failed dead letter deliveries by Trigger and cause over
+the last five minutes.
+
+```promql
+sum by (kn_trigger_namespace, kn_trigger_name, error_type) (
+  increase(kn_eventing_broker_filter_dispatch_attempts_total{kn_eventing_delivery_result="dead_letter_failure"}[5m])
+)
+```
