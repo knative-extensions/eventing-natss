@@ -74,7 +74,6 @@ func withLifecycleState(m *ConsumerManager) *ConsumerManager {
 	}
 	m.operations = make(map[string]chan struct{})
 	m.shutdownStarted = make(chan struct{})
-	m.shutdownDone = make(chan struct{})
 	return m
 }
 
@@ -543,7 +542,7 @@ func TestFetchLoopHandsOffMessagesFetchedBeforeStopping(t *testing.T) {
 	}
 }
 
-func TestConsumerManagerShutdownNaturallyDrainsAndIsIdempotent(t *testing.T) {
+func TestConsumerManagerShutdownNaturallyDrainsAndRejectsOtherCallers(t *testing.T) {
 	ctx := logCtx()
 	recorder := &lifecycleRecorder{}
 	producerStopped := make(chan struct{})
@@ -566,35 +565,39 @@ func TestConsumerManagerShutdownNaturallyDrainsAndIsIdempotent(t *testing.T) {
 		subscriptions: map[string]*TriggerSubscription{"uid": sub},
 	})
 
+	ownerResult := make(chan error, 1)
+	go func() { ownerResult <- manager.Shutdown(context.Background()) }()
+	receiveWithin(t, producerStopped, "Shutdown did not stop the fetch producer")
 	const callers = 20
 	results := make(chan error, callers)
-	go func() { results <- manager.Shutdown(context.Background()) }()
-	receiveWithin(t, producerStopped, "Shutdown did not stop the fetch producer")
-	for range callers - 1 {
+	for range callers {
 		go func() { results <- manager.Shutdown(context.Background()) }()
+	}
+	// Other callers are rejected without waiting for the owner's drain.
+	for range callers {
+		if err := receiveWithin(t, results, "concurrent Shutdown caller waited for drain"); !errors.Is(err, ErrConsumerManagerClosed) {
+			t.Errorf("Shutdown() error = %v, want manager closed", err)
+		}
 	}
 
 	// Natural drain waits without canceling dispatches or tearing resources down.
 	recorder.assertActions(t, "fetch-stop")
-
 	close(releaseInflight)
-	for range callers {
-		if err := receiveWithin(t, results, "concurrent Shutdown caller did not return"); err != nil {
-			t.Errorf("Shutdown() error = %v", err)
-		}
+	if err := receiveWithin(t, ownerResult, "shutdown owner did not finish"); err != nil {
+		t.Errorf("Shutdown() error = %v", err)
 	}
 	if got := manager.GetSubscriptionCount(); got != 0 {
 		t.Errorf("subscription count = %d, want 0", got)
 	}
 	wantActions := []string{"fetch-stop", "inflight-done", "unsubscribe", "cleanup", "run-cancel"}
 	recorder.assertActions(t, wantActions...)
-	if err := manager.Shutdown(context.Background()); err != nil {
-		t.Errorf("repeated Shutdown() error = %v", err)
+	if err := manager.Shutdown(context.Background()); !errors.Is(err, ErrConsumerManagerClosed) {
+		t.Errorf("repeated Shutdown() error = %v, want manager closed", err)
 	}
 	recorder.assertActions(t, wantActions...)
 }
 
-func TestConsumerManagerShutdownTimeoutIsStableAndIdempotent(t *testing.T) {
+func TestConsumerManagerShutdownTimeoutRetainsCleanupOwnership(t *testing.T) {
 	ctx := logCtx()
 	recorder := &lifecycleRecorder{}
 	sub, pullSub, filter := newStoppedSubscription(recorder)
@@ -613,8 +616,8 @@ func TestConsumerManagerShutdownTimeoutIsStableAndIdempotent(t *testing.T) {
 		t.Fatalf("Shutdown() error = %v, want context deadline exceeded", err)
 	}
 	recorder.assertActions(t, "dispatch-cancel")
-	if err := manager.Shutdown(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("repeated Shutdown() error = %v, want stable deadline error", err)
+	if err := manager.Shutdown(context.Background()); !errors.Is(err, ErrConsumerManagerClosed) {
+		t.Errorf("repeated Shutdown() error = %v, want manager closed", err)
 	}
 	recorder.assertActions(t, "dispatch-cancel")
 
