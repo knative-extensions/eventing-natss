@@ -20,10 +20,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/nats-io/nats.go"
-	"github.com/rickb777/date/period"
 	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	apierrs "k8s.io/apimachinery/pkg/api/errors"
@@ -300,21 +298,18 @@ func (r *Reconciler) buildConsumerConfig(trigger *eventingv1.Trigger, broker *ev
 	filterSubject := brokerutils.BrokerPublishSubjectName(broker.Namespace, broker.Name) + ".>"
 
 	// Default delivery configuration
-	ackWait := 30 * time.Second
 	maxDeliver := 3
 
-	// Apply effective delivery: trigger spec overrides broker spec field-by-field.
-	if delivery := brokerutils.EffectiveDelivery(trigger, broker); delivery != nil {
-		if delivery.Retry != nil {
-			maxDeliver = int(*delivery.Retry) + 1
-		}
-		if delivery.Timeout != nil {
-			timeout, err := period.Parse(*delivery.Timeout)
-			if err == nil {
-				ackWait, _ = timeout.Duration()
-			}
-		}
+	// A configured trigger delivery spec takes precedence over the broker's.
+	delivery := brokerutils.EffectiveDelivery(trigger, broker)
+	if delivery != nil && delivery.Retry != nil {
+		maxDeliver = int(*delivery.Retry) + 1
 	}
+
+	// The delivery timeout bounds each request to the subscriber. AckWait is
+	// longer, so JetStream redelivers only a message that the filter did not
+	// settle, for example because the filter stopped.
+	ackWait := brokerutils.ConsumerAckWait(brokerutils.DeliveryTimeout(delivery))
 
 	// Pull consumer configuration (no DeliverSubject or DeliverGroup)
 	return &nats.ConsumerConfig{

@@ -164,7 +164,6 @@ type TriggerSubscription struct {
 	handler        *TriggerHandler
 	streamName     string
 	consumerName   string
-	ackWait        time.Duration
 	fetchBatchSize int
 	fetchTimeout   time.Duration
 	maxConcurrency int
@@ -433,8 +432,8 @@ func (m *ConsumerManager) SubscribeTrigger(
 	streamName := brokerutils.BrokerStreamName(broker)
 	consumerName := brokerutils.TriggerConsumerName(triggerUID)
 
-	// Get consumer info (also verifies consumer exists)
-	consumerInfo, err := m.js.ConsumerInfo(streamName, consumerName)
+	// Verify that the consumer exists
+	_, err = m.js.ConsumerInfo(streamName, consumerName)
 	if err != nil {
 		handler.Cleanup()
 		if errors.Is(err, nats.ErrConsumerNotFound) {
@@ -442,7 +441,6 @@ func (m *ConsumerManager) SubscribeTrigger(
 		}
 		return fmt.Errorf("failed to get consumer info: %w", err)
 	}
-	ackWait := consumerInfo.Config.AckWait
 
 	// Resolve per-trigger fetch parameters.
 	// Trigger annotations take precedence; absent or invalid values fall back
@@ -481,7 +479,6 @@ func (m *ConsumerManager) SubscribeTrigger(
 		handler:        handler,
 		streamName:     streamName,
 		consumerName:   consumerName,
-		ackWait:        ackWait,
 		fetchBatchSize: fetchBatchSize,
 		fetchTimeout:   fetchTimeout,
 		maxConcurrency: maxConcurrency,
@@ -533,9 +530,9 @@ func (m *ConsumerManager) startFetchLoopLocked(ts *TriggerSubscription, logger *
 // message acquires its slot within microseconds — no message sits fetched-but-
 // unprocessed with JetStream's AckWait clock already running. When all slots
 // are occupied the loop waits one fetchTimeout before re-checking, leaving
-// messages safely in the stream. Each dispatch goroutine carries a context
-// deadline equal to the consumer's AckWait so that the outbound HTTP call is
-// cancelled before JetStream redelivers the message.
+// messages safely in the stream. Each dispatch runs in ts.dispatchCtx, which
+// is cancelled only when the subscription stops. The handler bounds each
+// request with the delivery timeout, which is shorter than AckWait.
 //
 // Three contexts govern lifetime:
 //   - stopCtx stops the loop before its next pull request. An in-progress
@@ -574,9 +571,9 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 
 		// Determine how many messages to request this round.
 		// Cap the request to the number of free semaphore slots so every
-		// returned message can acquire its slot immediately — keeping our
-		// AckWait context aligned with JetStream's delivery clock. fetchLoop
-		// is the only goroutine that acquires slots, so cap(sem)-len(sem) is a
+		// returned message can acquire its slot immediately — keeping the time
+		// between delivery and dispatch, which counts against AckWait, short.
+		// fetchLoop is the only goroutine that acquires slots, so cap(sem)-len(sem) is a
 		// stable lower bound: in-flight goroutines can only release slots
 		// between here and the acquire, never consume new ones.
 		available := cap(sem) - len(sem)
@@ -635,16 +632,7 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 					ts.inflight.Done()
 				}()
 
-				var msgCtx context.Context
-				var cancel context.CancelFunc
-				if ts.ackWait > 0 {
-					msgCtx, cancel = context.WithTimeout(ts.dispatchCtx, ts.ackWait)
-				} else {
-					msgCtx, cancel = context.WithCancel(ts.dispatchCtx)
-				}
-				defer cancel()
-
-				ts.handler.HandleMessage(msgCtx, msg)
+				ts.handler.HandleMessage(ts.dispatchCtx, msg)
 			}()
 		}
 	}
@@ -704,8 +692,9 @@ func (m *ConsumerManager) UnsubscribeTrigger(triggerUID string) error {
 	// to exit before tearing down the NATS subscription and trigger handler.
 	// Without this wait, in-flight goroutines could race with Unsubscribe
 	// (msg.Ack on a closed subscription) and with handler.Cleanup (concurrent
-	// filter evaluation and cleanup). Bounded by ackWait via msgCtx;
-	// resolves in milliseconds when the HTTP client respects ctx cancellation.
+	// filter evaluation and cleanup). Canceling dispatchCtx interrupts subscriber
+	// requests; reply forwarding, dead letter delivery and message settlement
+	// have a separate deadline of one AckWait.
 	sub.inflight.Wait()
 
 	if err := sub.finalize(); err != nil {
