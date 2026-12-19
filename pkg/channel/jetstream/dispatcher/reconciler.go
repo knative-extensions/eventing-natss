@@ -92,7 +92,7 @@ func (r *Reconciler) ReconcileKind(ctx context.Context, nc *v1alpha1.NatsJetStre
 		return err
 	}
 
-	return r.reconcileSubscriberStatuses(ctx, nc)
+	return r.reconcileSubscriberStatuses(ctx, nc, nil)
 }
 
 func (r *Reconciler) reconcileOrphanedSubscriptions(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel) error {
@@ -164,7 +164,7 @@ func (r *Reconciler) reconcileOrphanedSubscriptions(ctx context.Context, nc *v1a
 	return nil
 }
 
-func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel) error {
+func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alpha1.NatsJetStreamChannel, failures map[string]error) error {
 	logger := logging.FromContext(ctx)
 	after := nc.DeepCopy()
 	after.Status.Subscribers = make([]v1.SubscriberStatus, len(nc.Spec.Subscribers))
@@ -178,6 +178,11 @@ func (r *Reconciler) reconcileSubscriberStatuses(ctx context.Context, nc *v1alph
 			Ready:              corev1.ConditionUnknown,
 		}
 
+		if err := failures[string(s.UID)]; err != nil {
+			after.Status.Subscribers[i].Ready = corev1.ConditionFalse
+			after.Status.Subscribers[i].Message = err.Error()
+			continue
+		}
 		_, err := r.js.ConsumerInfo(r.streamNameFunc(nc), r.consumerNameFunc(string(s.UID)))
 		if err != nil {
 			after.Status.Subscribers[i].Ready = corev1.ConditionFalse
@@ -332,16 +337,24 @@ func (r *Reconciler) syncChannel(ctx context.Context, nc *v1alpha1.NatsJetStream
 		logger.Errorw("failure occurred during reconcile consumers", zap.Error(err))
 
 		if errs, ok := err.(commonerr.SubscriberErrors); ok {
+			failures := make(map[string]error, len(errs))
 			for _, subErr := range errs {
+				failures[subErr.UID] = subErr.Err
 				controller.GetEventRecorder(ctx).Event(
 					nc,
 					corev1.EventTypeWarning,
 					ReasonJetstreamConsumerFailed,
-					fmt.Sprintf("Failed to create subscriber for UID: %s: %s", subErr.UID, subErr.Err.Error()),
+					fmt.Sprintf("Failed to reconcile subscriber for UID: %s: %s", subErr.UID, subErr.Err.Error()),
 				)
 			}
 
-			// don't let the controller report extra information due to subscriber error, just requeue in 10 seconds.
+			// One failed operation must not prevent status updates for
+			// other subscribers while the controller retries.
+			if isLeader {
+				if err := r.reconcileSubscriberStatuses(ctx, nc, failures); err != nil {
+					return err
+				}
+			}
 			return controller.NewRequeueAfter(10 * time.Second)
 		}
 
