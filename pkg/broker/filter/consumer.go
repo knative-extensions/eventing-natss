@@ -33,6 +33,7 @@ import (
 	"go.uber.org/zap"
 
 	duckv1 "knative.dev/pkg/apis/duck/v1"
+	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
 
 	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
@@ -426,6 +427,13 @@ func (m *ConsumerManager) SubscribeTrigger(
 		return nil
 	}
 
+	// Existing subscriptions can update locally. Only a new subscription
+	// needs JetStream, so avoid a request timeout and workqueue backoff
+	// while the client is still trying to connect.
+	if m.conn != nil && m.conn.IsReconnecting() {
+		return controller.NewRequeueAfter(time.Second)
+	}
+
 	// Create the trigger handler
 	handler, err := NewTriggerHandler(
 		m.ctx,
@@ -599,6 +607,16 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 			// remain in the stream, then re-check.
 			select {
 			case <-time.After(fetchTimeout):
+			case <-stopCtx.Done():
+				return
+			}
+			continue
+		}
+		// A pull published during a reconnect can outlive its local Fetch
+		// deadline in the NATS buffer and consume messages after recovery.
+		if m.conn != nil && m.conn.IsReconnecting() {
+			select {
+			case <-time.After(DefaultFetchTimeout):
 			case <-stopCtx.Done():
 				return
 			}
