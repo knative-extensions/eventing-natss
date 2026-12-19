@@ -18,22 +18,30 @@ package dispatcher
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
+	cehttp "github.com/cloudevents/sdk-go/v2/protocol/http"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
+	"knative.dev/eventing/pkg/broker"
 	"knative.dev/eventing/pkg/eventingtls"
 	"knative.dev/eventing/pkg/kncloudevents"
+	"knative.dev/eventing/pkg/kncloudevents/attributes"
 	"knative.dev/pkg/apis"
 	duckv1 "knative.dev/pkg/apis/duck/v1"
+	"knative.dev/pkg/network"
+	"knative.dev/pkg/system"
 
 	dispatchertesting "knative.dev/eventing-natss/pkg/channel/jetstream/dispatcher/testing"
 )
@@ -67,15 +75,21 @@ func testSendMessageDeadLetterSettlement(t *testing.T, subscriberStatus, deadLet
 	var mu sync.Mutex
 	subscriberCalls, deadLetterCalls := 0, 0
 	deadLetterErrorCode := ""
+	failureBody := strings.Repeat("subscriber error ", 80)
+	wantErrorData := base64.StdEncoding.EncodeToString([]byte(failureBody))[:attributes.KnativeErrorDataExtensionMaxLength]
 	subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
 		subscriberCalls++
 		mu.Unlock()
 		w.WriteHeader(subscriberStatus)
+		_, _ = w.Write([]byte(failureBody))
 	}))
 	defer subscriber.Close()
 	var sub *nats.Subscription
 	deadLetterSink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Ce-Knativeerrordata"); got != wantErrorData {
+			t.Errorf("dead letter error data did not preserve the encoded prefix, length = %d", len(got))
+		}
 		info, err := sub.ConsumerInfo()
 		if err != nil {
 			t.Errorf("ConsumerInfo during dead letter delivery: %v", err)
@@ -160,5 +174,28 @@ func testSendMessageDeadLetterSettlement(t *testing.T, subscriberStatus, deadLet
 	}
 	if redelivered, err := sub.Fetch(1, nats.MaxWait(200*time.Millisecond)); !errors.Is(err, nats.ErrTimeout) {
 		t.Errorf("Fetch after the dead letter delivery: got %d messages, err %v; want a timeout", len(redelivered), err)
+	}
+}
+
+func TestDeadLetterErrorFromBrokerFilter(t *testing.T) {
+	filter := &apis.URL{Scheme: "http", Host: network.GetServiceHostname("broker-filter", system.Namespace())}
+	subscriber := &apis.URL{Scheme: "http", Host: "subscriber.example.com", Path: "/events"}
+	body := []byte(strings.Repeat("subscriber failure ", 80))
+	response, err := json.Marshal(broker.ErrExtensionInfo{ErrDestination: subscriber, ErrResponseBody: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failure := &kncloudevents.DispatchInfo{ResponseCode: http.StatusBadRequest, ResponseBody: response}
+	event := cloudevents.NewEvent()
+	req := httptest.NewRequest(http.MethodPost, "http://sink.example.com", nil)
+	if err := cehttp.WriteRequest(t.Context(), binding.ToMessage(&event), req, deadLetterErrorTransformers(filter, failure)); err != nil {
+		t.Fatal(err)
+	}
+	if got := req.Header.Get("Ce-Knativeerrordest"); got != subscriber.String() {
+		t.Errorf("error destination = %v, want %v", got, subscriber)
+	}
+	want := base64.StdEncoding.EncodeToString(body)[:attributes.KnativeErrorDataExtensionMaxLength]
+	if got := req.Header.Get("Ce-Knativeerrordata"); got != want {
+		t.Errorf("error data does not match the subscriber response prefix")
 	}
 }

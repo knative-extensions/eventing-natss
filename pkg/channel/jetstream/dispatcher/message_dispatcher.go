@@ -19,6 +19,7 @@ package dispatcher
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,12 +28,14 @@ import (
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel/trace"
 
-	"knative.dev/pkg/apis"
-
 	"go.uber.org/zap"
+	"knative.dev/eventing/pkg/broker"
 	"knative.dev/eventing/pkg/kncloudevents"
 	"knative.dev/eventing/pkg/kncloudevents/attributes"
+	"knative.dev/pkg/apis"
 	"knative.dev/pkg/logging"
+	"knative.dev/pkg/network"
+	"knative.dev/pkg/system"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cloudevents/sdk-go/v2/binding"
@@ -51,9 +54,6 @@ func getClientForAddressable(addressable duckv1.Addressable) (*http.Client, erro
 
 //go:linkname sanitizeAddressable knative.dev/eventing/pkg/kncloudevents.sanitizeAddressable
 func sanitizeAddressable(addressable *duckv1.Addressable) *duckv1.Addressable
-
-//go:linkname dispatchExecutionInfoTransformers knative.dev/eventing/pkg/kncloudevents.dispatchExecutionInfoTransformers
-func dispatchExecutionInfoTransformers(destination *apis.URL, dispatchExecutionInfo *kncloudevents.DispatchInfo) binding.Transformers
 
 //go:linkname executeRequest knative.dev/eventing/pkg/kncloudevents.(*Dispatcher).executeRequest
 func executeRequest(d *kncloudevents.Dispatcher, ctx context.Context, target duckv1.Addressable, message cloudevents.Message, additionalHeaders http.Header, retryConfig *kncloudevents.RetryConfig, oidcServiceAccount *types.NamespacedName, transformers ...binding.Transformer) (context.Context, cloudevents.Message, *kncloudevents.DispatchInfo, error)
@@ -285,7 +285,7 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 	if err != nil {
 		// If DeadLetter is configured, then send original message with knative error extensions
 		if config.deadLetterSink != nil {
-			dispatchTransformers := dispatchExecutionInfoTransformers(config.reply.URL, dispatchExecutionInfo)
+			dispatchTransformers := deadLetterErrorTransformers(config.reply.URL, dispatchExecutionInfo)
 			_, deadLetterResponse, dispatchExecutionInfo, deadLetterErr := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, responseAdditionalHeaders, config.retryConfig, config.oidcServiceAccount, append(config.transformers, dispatchTransformers))
 			if deadLetterErr != nil {
 				return dispatchExecutionInfo, fmt.Errorf("failed to forward reply to %s (%v) and failed to send it to the dead letter sink %s (%v)", config.reply.URL, err, config.deadLetterSink.URL, deadLetterErr)
@@ -306,16 +306,31 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 	return dispatchExecutionInfo, ackErr
 }
 
+func deadLetterErrorTransformers(destination *apis.URL, failure *kncloudevents.DispatchInfo) binding.Transformers {
+	if destination == nil {
+		destination = &apis.URL{}
+	}
+	body := failure.ResponseBody
+	// The broker filter wraps the actual subscriber's destination and response.
+	// A recovered JetStream delivery has no HTTP response to unwrap.
+	if failure.ResponseCode != kncloudevents.NoResponse && destination.Host == network.GetServiceHostname("broker-filter", system.Namespace()) {
+		var info broker.ErrExtensionInfo
+		if err := json.Unmarshal(body, &info); err != nil || info.ErrDestination == nil {
+			return nil
+		}
+		destination = sanitizeAddressable(&duckv1.Addressable{URL: info.ErrDestination}).URL
+		body = info.ErrResponseBody
+	}
+
+	// Bound the input before encoding so the complete result fits the extension.
+	limit := base64.StdEncoding.DecodedLen(attributes.KnativeErrorDataExtensionMaxLength)
+	data := base64.StdEncoding.EncodeToString(body[:min(len(body), limit)])
+	return attributes.KnativeErrorTransformers(*destination.URL(), failure.ResponseCode, data)
+}
+
 func (config *senderConfig) sendToDeadLetterSink(ctx context.Context, dispatcher *kncloudevents.Dispatcher, message binding.Message, destination *apis.URL, failure *kncloudevents.DispatchInfo, timeout time.Duration) (*kncloudevents.DispatchInfo, error) {
 	retry := jsutils.DeadLetterRetryConfig(config.retryConfig, timeout)
-	var errorAttributes binding.Transformers
-	if failure.ResponseCode == kncloudevents.NoResponse {
-		// JetStream redelivery cannot recover the original HTTP response.
-		errorAttributes = attributes.KnativeErrorTransformers(*destination.URL(), kncloudevents.NoResponse, base64.StdEncoding.EncodeToString(failure.ResponseBody))
-	} else {
-		errorAttributes = dispatchExecutionInfoTransformers(destination, failure)
-	}
-	transformers := append(config.transformers, errorAttributes)
+	transformers := append(config.transformers, deadLetterErrorTransformers(destination, failure))
 	send := func() (*kncloudevents.DispatchInfo, error) {
 		_, response, info, err := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, config.additionalHeaders, &retry, config.oidcServiceAccount, transformers)
 		if response != nil {
