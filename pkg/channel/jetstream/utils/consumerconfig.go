@@ -30,6 +30,9 @@ import (
 	_ "unsafe"
 )
 
+// AckWaitMargin is the extra time JetStream allows after a request timeout.
+const AckWaitMargin = 500 * time.Millisecond
+
 //go:linkname generateBackoffFn knative.dev/eventing/pkg/kncloudevents.generateBackoffFn
 func generateBackoffFn(config *kncloudevents.RetryConfig) retryablehttp.Backoff
 

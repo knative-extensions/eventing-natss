@@ -35,6 +35,7 @@ import (
 	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"knative.dev/eventing-natss/pkg/apis/messaging/v1alpha1"
 	commonce "knative.dev/eventing-natss/pkg/common/cloudevents"
 	commonerr "knative.dev/eventing-natss/pkg/common/error"
 	"knative.dev/eventing-natss/pkg/tracing"
@@ -140,247 +141,166 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	d.consumerUpdateLock.Lock()
 	defer d.consumerUpdateLock.Unlock()
 
-	currentSubs, ok := d.channelSubscribers[channelNamespacedName]
-	if !ok {
-		currentSubs = sets.New[string]()
-	}
-	expectedSubs := sets.New[string](config.SubscriptionsUIDs()...)
+	currentSubs := d.channelSubscribers[channelNamespacedName]
+	// A replica may see a subscription before its durable exists, or lose
+	// the creation reply. Either way it may later need to remove the durable.
+	nextSubs := sets.New[string](config.SubscriptionsUIDs()...)
 
-	toAddSubs := expectedSubs.Difference(currentSubs)
-	toRemoveSubs := currentSubs.Difference(expectedSubs)
-	toUpdateSubs := currentSubs.Intersection(expectedSubs)
-
-	nextSubs := sets.New[string]()
 	var subErrs commonerr.SubscriberErrors
 	for _, sub := range config.Subscriptions {
-
 		uid := string(sub.UID)
-		subLogger := logger.With(zap.String("sub_uid", uid))
+		subCtx := logging.WithLogger(ctx, logger.With(zap.String("sub_uid", uid)))
+		_, err := d.subscribe(subCtx, config, sub, isLeader)
+		subErrs.AddError(uid, err)
+	}
 
-		var (
-			status SubscriberStatusType
-			err    error
-		)
-
-		if toUpdateSubs.Has(uid) {
-			subLogger.Debugw("updating existing subscription")
-			_ = d.updateSubscription(logging.WithLogger(ctx, subLogger), config, sub, isLeader)
+	for uid := range currentSubs.Difference(nextSubs) {
+		if consumer := d.consumers[types.UID(uid)]; consumer != nil {
+			delete(d.consumers, types.UID(uid))
+			subErrs.AddError(uid, consumer.Close())
 		}
-
-		if toAddSubs.Has(uid) {
-			subLogger.Debugw("subscription not configured for dispatcher, subscribing")
-			status, err = d.subscribe(logging.WithLogger(ctx, subLogger), config, sub, isLeader)
+		// ObserveDeletion has no stream name. Only local cleanup remains.
+		if config.StreamName == "" {
+			continue
+		}
+		name := d.consumerNameFunc(uid)
+		var err error
+		if isLeader {
+			err = d.js.DeleteConsumer(config.StreamName, name)
 		} else {
-			subLogger.Debugw("subscription already up to date")
-			status = SubscriberStatusTypeUpToDate
+			// An observer may take over before the leader finishes deleting.
+			_, err = d.js.ConsumerInfo(config.StreamName, name)
 		}
-
-		logger.Debugw("Subscription status after add/update", zap.Any("SubStatus", status))
-
-		switch status {
-		case SubscriberStatusTypeCreated, SubscriberStatusTypeUpToDate:
+		if errors.Is(err, nats.ErrConsumerNotFound) || errors.Is(err, nats.ErrStreamNotFound) {
+			continue
+		}
+		if !isLeader || err != nil {
 			nextSubs.Insert(uid)
-		case SubscriberStatusTypeDeleted, SubscriberStatusTypeSkipped, SubscriberStatusTypeError:
-			nextSubs.Delete(uid)
 		}
-
 		if err != nil {
-			subErrs.AddError(uid, err)
+			subErrs.AddError(uid, fmt.Errorf("reconcile removal of consumer %s: %w", name, err))
 		}
 	}
 
-	for _, toRemove := range toRemoveSubs.UnsortedList() {
-		subLogger := logger.With(zap.String("sub_uid", toRemove))
-		subLogger.Debugw("extraneous subscription configured for dispatcher, unsubscribing")
-		err := d.unsubscribe(ctx, config, types.UID(toRemove), isLeader)
-		if err != nil {
-			subErrs.AddError(toRemove, err)
-		}
-
-		nextSubs.Delete(toRemove)
+	if len(nextSubs) == 0 {
+		delete(d.channelSubscribers, channelNamespacedName)
+	} else {
+		d.channelSubscribers[channelNamespacedName] = nextSubs
 	}
-
-	d.channelSubscribers[channelNamespacedName] = nextSubs
-
-	// subErrs used to be a *SubscriberErrors but the return type is always non-nil since the interface type on the
-	// return isn't the same as the type of subErrs: https://yourbasic.org/golang/gotcha-why-nil-error-not-equal-nil/
 	if len(subErrs) > 0 {
 		return subErrs
 	}
-
 	return nil
 }
 
-func (d *Dispatcher) updateSubscription(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) error {
-	logger := logging.FromContext(ctx)
-	d.consumers[sub.UID].UpdateSubscription(&config, sub)
-	consumerName := d.consumerNameFunc(string(sub.UID))
-
-	if isLeader {
-		deliverSubject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
-
-		consInfo, err := d.js.ConsumerInfo(config.StreamName, consumerName)
-		if err != nil {
-			logger.Warnw("failed to get consumer to update", zap.Error(err),
-				zap.String("consumer", consumerName), zap.String("stream", config.StreamName))
-		}
-
-		var consumerConfig *nats.ConsumerConfig
-		// we do not allow update existing consumers from push consumer to pull
-		if isPushConsumer(consInfo) {
-			consumerConfig = buildPushConsumerConfig(consumerName, deliverSubject, config.ConsumerConfigTemplate, sub.RetryConfig)
-		} else {
-			consumerConfig = buildPullConsumerConfig(consumerName, config.ConsumerConfigTemplate, sub.RetryConfig)
-		}
-
-		_, err = d.js.UpdateConsumer(config.StreamName, consumerConfig)
-		if err != nil {
-			logger.Errorw("failed to update queue subscription for consumer", zap.Error(err))
-			return err
-		}
-	}
-
-	return nil
-}
-
-func isPushConsumer(info *nats.ConsumerInfo) bool {
-	return len(info.Config.DeliverSubject) > 0
-}
-
-func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (SubscriberStatusType, error) {
-	logger := logging.FromContext(ctx)
-
-	info, err := d.getOrEnsureConsumer(ctx, config, sub, isLeader)
-	logger.Debugw("ConsumerInfo created", zap.Any("ConsumerInfo", info))
+// subscribe reports whether the durable exists, even if local registration fails.
+func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (bool, error) {
+	consumer := d.consumers[sub.UID]
+	info, err := d.ensureConsumer(config, sub, isLeader)
 	if err != nil {
-		if errors.Is(err, nats.ErrConsumerNotFound) {
-			//	this error can only occur if the dispatcher is not the leader
-			logger.Infow("dispatcher not leader and consumer does not exist yet")
-			return SubscriberStatusTypeSkipped, nil
+		if consumer != nil {
+			// Use the current destination even when JetStream rejects an update.
+			consumer.UpdateSubscription(&config, sub)
+		} else if !isLeader && errors.Is(err, nats.ErrConsumerNotFound) {
+			// The leader has yet to create the durable.
+			return false, nil
 		}
-
-		logger.Errorw("failed to getOrEnsureConsumer during subscribe")
-		return SubscriberStatusTypeError, err
+		return info != nil, fmt.Errorf("reconcile consumer %s: %w", sub.UID, err)
 	}
 
-	var consumer Consumer
-	if isPushConsumer(info) {
-		pushConsumer := &PushConsumer{
-			sub:              sub,
-			dispatcher:       d.dispatcher,
-			channelNamespace: config.Namespace,
-			logger:           logger,
-			ctx:              ctx,
-			natsConsumerInfo: info,
-		}
-		jsSub, err := d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, pushConsumer.MsgHandler,
-			nats.Bind(info.Stream, info.Name), nats.ManualAck())
-		if err != nil {
-			logger.Errorw("failed to create queue subscription for consumer")
-			return SubscriberStatusTypeError, err
-		}
-		pushConsumer.jsSub = jsSub
+	sub.ackWait = info.Config.AckWait
+	if consumer != nil {
+		consumer.UpdateSubscription(&config, sub)
+		return true, nil
+	}
 
-		mp := otel.GetMeterProvider()
-		tp := otel.GetTracerProvider()
-		pushConsumer.tracer = tp.Tracer(scopeName)
-
-		meter := mp.Meter(scopeName)
-		pushConsumer.dispatchDuration, err = meter.Float64Histogram(
-			"kn.eventing.dispatch.duration",
-			metric.WithDescription("The duration to dispatch the event"),
-			metric.WithUnit("s"),
-			metric.WithExplicitBucketBoundaries(latencyBounds...),
-		)
-		if err != nil {
-			logger.Errorw("failed to set up dispatch duration metric", zap.Error(err))
-			return SubscriberStatusTypeError, err
-		}
-		consumer = pushConsumer
+	if info.Config.DeliverSubject != "" {
+		consumer, err = d.bindPushConsumer(ctx, config, sub, info)
 	} else {
-		natsSub, err := d.js.PullSubscribe(".>", info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
-		if err != nil {
-			logger.Errorw("failed to pull subscribe to jetstream", zap.Error(err))
-			return SubscriberStatusTypeError, err
-		}
-		consumer, err = NewPullConsumer(ctx, natsSub, sub, d.dispatcher, &config)
-		if err != nil {
-			logger.Errorw("failed to create pull consumer", zap.Error(err))
-			return SubscriberStatusTypeError, err
-		}
-		err = consumer.(*PullConsumer).Start()
-		if err != nil {
-			logger.Errorw("failed to start pull consumer", zap.Error(err))
-			return SubscriberStatusTypeError, err
-		}
+		consumer, err = d.bindPullConsumer(ctx, config, sub, info)
 	}
-
+	if err != nil {
+		return true, err
+	}
 	d.consumers[sub.UID] = consumer
-
-	return 0, nil
+	return true, nil
 }
 
-func (d *Dispatcher) unsubscribe(ctx context.Context, config ChannelConfig, uid types.UID, isLeader bool) (err error) {
-	consumer, ok := d.consumers[uid]
-	if !ok {
-		return fmt.Errorf(
-			"unable to unsubscribe, Consumer is not present in consumers map for UID: %s",
-			string(uid),
-		)
+func (d *Dispatcher) ensureConsumer(config ChannelConfig, sub Subscription, isLeader bool) (*nats.ConsumerInfo, error) {
+	name := d.consumerNameFunc(string(sub.UID))
+	info, err := d.js.ConsumerInfo(config.StreamName, name)
+	if !isLeader || (err != nil && !errors.Is(err, nats.ErrConsumerNotFound)) {
+		return info, err
 	}
 
-	delete(d.consumers, uid)
-
-	defer func() {
-		if isLeader {
-			if err2 := d.deleteConsumer(ctx, config, string(uid)); err2 != nil {
-				if err == nil {
-					err = err2
-				} else {
-					err = fmt.Errorf("failed to deleteConsumer after failed consumer.Close(): %s: %w", err2.Error(), err)
-				}
-			}
-		}
-	}()
-
-	return consumer.Close()
-}
-
-// getOrEnsureConsumer obtains the current ConsumerInfo for this Subscription, updating/creating one if the dispatcher
-// is a leader.
-func (d *Dispatcher) getOrEnsureConsumer(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (*nats.ConsumerInfo, error) {
-	logger := logging.FromContext(ctx)
-
-	consumerName := d.consumerNameFunc(string(sub.UID))
-
-	if isLeader {
-		deliverSubject := d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
-		consumerConfig := buildConsumerConfig(ctx, &config, consumerName, deliverSubject, sub.RetryConfig)
-
-		// AddConsumer is idempotent so this will either create the consumer, update to match expected config, or no-op
-		info, err := d.js.AddConsumer(config.StreamName, consumerConfig)
+	template := config.ConsumerConfigTemplate
+	if err == nil {
+		// An existing durable cannot switch between push and pull.
+		cfg := buildConsumerConfig(name, info.Config.DeliverSubject, template, sub)
+		updated, err := d.js.UpdateConsumer(config.StreamName, cfg)
 		if err != nil {
-			logger.Errorw("failed to add consumer")
-			return nil, err
+			// Keep the durable visible to cleanup even on the first reconciliation.
+			return info, err
 		}
-
-		return info, nil
+		return updated, nil
 	}
 
-	// dispatcher isn't leader, try and retrieve an existing consumer
-	return d.js.ConsumerInfo(config.StreamName, consumerName)
+	// A recreated durable must match any surviving local binding.
+	push := template == nil || template.ConsumerType != v1alpha1.PullConsumerType
+	if local := d.consumers[sub.UID]; local != nil {
+		push = local.ConsumerType() == PushConsumerType
+	}
+	var subject string
+	if push {
+		subject = d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
+	}
+	return d.js.AddConsumer(config.StreamName, buildConsumerConfig(name, subject, template, sub))
 }
 
-func (d *Dispatcher) deleteConsumer(ctx context.Context, config ChannelConfig, uid string) error {
-	logger := logging.FromContext(ctx)
-	consumerName := d.consumerNameFunc(uid)
-
-	if err := d.js.DeleteConsumer(config.StreamName, consumerName); err != nil {
-		logger.Errorw("failed to delete JetStream Consumer", zap.Error(err))
-		return err
+func (d *Dispatcher) bindPushConsumer(ctx context.Context, config ChannelConfig, sub Subscription, info *nats.ConsumerInfo) (*PushConsumer, error) {
+	meter := otel.GetMeterProvider().Meter(scopeName)
+	duration, err := meter.Float64Histogram(
+		"kn.eventing.dispatch.duration",
+		metric.WithDescription("The duration to dispatch the event"),
+		metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(latencyBounds...),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("set up dispatch duration metric: %w", err)
 	}
+	push := &PushConsumer{
+		sub:              sub,
+		dispatcher:       d.dispatcher,
+		channelNamespace: config.Namespace,
+		channelName:      config.Name,
+		logger:           logging.FromContext(ctx),
+		ctx:              ctx,
+		tracer:           otel.GetTracerProvider().Tracer(scopeName),
+		dispatchDuration: duration,
+	}
+	push.jsSub, err = d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, push.MsgHandler,
+		nats.Bind(info.Stream, info.Name), nats.ManualAck())
+	if err != nil {
+		return nil, fmt.Errorf("bind push consumer %s: %w", info.Name, err)
+	}
+	return push, nil
+}
 
-	return nil
+func (d *Dispatcher) bindPullConsumer(ctx context.Context, config ChannelConfig, sub Subscription, info *nats.ConsumerInfo) (*PullConsumer, error) {
+	binding, err := d.js.PullSubscribe(".>", info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
+	if err != nil {
+		return nil, fmt.Errorf("bind pull consumer %s: %w", info.Name, err)
+	}
+	pull, err := NewPullConsumer(ctx, binding, sub, d.dispatcher, &config)
+	if err != nil {
+		_ = binding.Unsubscribe()
+		return nil, fmt.Errorf("create pull consumer: %w", err)
+	}
+	if err := pull.Start(); err != nil {
+		_ = binding.Unsubscribe()
+		return nil, err
+	}
+	return pull, nil
 }
 
 func (d *Dispatcher) messageReceiver(ctx context.Context, ch eventingchannels.ChannelReference, event event.Event, _ nethttp.Header) error {
