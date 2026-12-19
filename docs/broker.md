@@ -421,7 +421,7 @@ spec:
 
 The filter dispatches messages concurrently using a per-trigger counting semaphore controlled by `max-concurrency`. The semaphore is acquired **before** fetching each message's dispatch goroutine, so when all slots are occupied the fetch loop stalls and new messages remain in the JetStream stream with their AckWait clocks not yet running. This prevents unbounded goroutine growth and avoids the AckWait expiry / duplicate-delivery problem that arises when messages are fetched faster than they can be processed.
 
-Each subscriber request uses `spec.delivery.timeout`, or 30 seconds when unset. A request that times out counts as a retriable failure. The consumer's `AckWait` is the request timeout plus 10 seconds, leaving time to settle the message before JetStream redelivers it. AckWait provides a fallback when the filter stops before acknowledging or rejecting a message. Before forwarding a reply or sending to a dead letter sink, the filter extends AckWait to allow that request to finish.
+Each request to a subscriber or dead letter sink uses `spec.delivery.timeout`, or 30 seconds when unset. A request that times out counts as a retriable failure. The consumer's `AckWait` is the request timeout plus 10 seconds, leaving time to settle the message before JetStream redelivers it. AckWait provides a fallback when the filter stops before acknowledging or rejecting a message. The filter extends `AckWait` before forwarding a reply and keeps extending it while delivering to a dead letter sink, including during backoff.
 
 Slow triggers affect only their own semaphore — they cannot starve or delay other triggers sharing the same filter pod.
 
@@ -476,7 +476,11 @@ When a subscriber returns an error or times out:
 2. **Other non-2xx responses, such as 400, 403, and 413**: Message is terminated without retrying; if a dead letter sink is configured, the event is sent there first
 3. **Network errors**: Message is redelivered with backoff
 
-After all retries are exhausted, if a dead letter sink is configured, the event is sent there before being acknowledged.
+When the subscriber exhausts its retries, the filter sends the event to the configured dead letter sink before acknowledging it.
+
+The dead letter sink gets its own retries using the same `retry`, `backoffPolicy`, and `backoffDelay` as the subscriber. For example, with `retry: 2`, a subscriber that returns 400 receives one request. If the sink keeps returning 503, it receives three requests. With `retry` unset or zero, the sink receives one request. A non-retriable response from the sink ends delivery immediately. Each event holds one of the Trigger's concurrency slots during sink requests and backoff. Changing the sink or retry policy affects future deliveries. An ongoing delivery keeps the destination and policy it started with.
+
+With a dead letter sink, JetStream can redeliver an unacknowledged event even after the final subscriber attempt. JetStream cannot tell whether the subscriber received an interrupted request. After an interruption the filter therefore tries the subscriber again. If that request fails with no retries left, the sink gets its own retry budget. A lost acknowledgement can cause a duplicate delivery to either endpoint.
 
 ## Troubleshooting
 

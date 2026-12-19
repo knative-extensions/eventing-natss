@@ -33,6 +33,7 @@ import (
 	"knative.dev/pkg/apis"
 	duckv1 "knative.dev/pkg/apis/duck/v1"
 
+	eventingduckv1 "knative.dev/eventing/pkg/apis/duck/v1"
 	"knative.dev/eventing/pkg/kncloudevents"
 
 	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
@@ -74,10 +75,10 @@ func TestDispatchAttemptsCounter(t *testing.T) {
 		},
 	}, {
 		name:                "subscriber retries exhausted and dead letter failure after retry",
-		subscriberResponses: []int{http.StatusInternalServerError},
+		subscriberResponses: []int{http.StatusInternalServerError, http.StatusInternalServerError},
 		deadLetterResponses: []int{http.StatusServiceUnavailable, http.StatusBadRequest},
 		want: map[dispatchLabels]int64{
-			{"subscriber_retry", 500, "500"}:    1,
+			{"subscriber_retry", 500, "500"}:    2,
 			{"dead_letter_failure", 400, "400"}: 1,
 		},
 	}}
@@ -118,6 +119,9 @@ func TestDispatchAttemptsCounter(t *testing.T) {
 			trigger := makeTriggerWithUID(namespace, triggerName, brokerName, triggerUID)
 			subscriberURL, _ := apis.ParseURL(subscriberServer.URL)
 			deadLetterURL, _ := apis.ParseURL(deadLetterServer.URL)
+			retries := int32(len(tc.subscriberResponses) - 1)
+			retryConfig, err := kncloudevents.RetryConfigFromDeliverySpec(eventingduckv1.DeliverySpec{Retry: &retries})
+			require.NoError(t, err)
 			noRetryConfig := kncloudevents.NoRetries()
 			if err := cm.SubscribeTrigger(
 				trigger,
@@ -125,7 +129,7 @@ func TestDispatchAttemptsCounter(t *testing.T) {
 				duckv1.Addressable{URL: subscriberURL},
 				nil,
 				&duckv1.Addressable{URL: deadLetterURL},
-				&kncloudevents.RetryConfig{RetryMax: len(tc.subscriberResponses) - 1},
+				&retryConfig,
 				&noRetryConfig,
 			); err != nil {
 				t.Fatalf("SubscribeTrigger: %v", err)

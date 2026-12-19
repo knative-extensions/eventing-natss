@@ -302,7 +302,11 @@ func (r *Reconciler) buildConsumerConfig(trigger *eventingv1.Trigger, broker *ev
 
 	// A configured trigger delivery spec takes precedence over the broker's.
 	delivery := brokerutils.EffectiveDelivery(trigger, broker)
-	if delivery != nil && delivery.Retry != nil {
+	if delivery != nil && delivery.DeadLetterSink != nil {
+		// The filter enforces the subscriber budget. A crash while sending
+		// to the sink must not consume the last JetStream delivery.
+		maxDeliver = -1
+	} else if delivery != nil && delivery.Retry != nil {
 		maxDeliver = int(*delivery.Retry) + 1
 	}
 

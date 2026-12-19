@@ -459,6 +459,21 @@ func TestBuildConsumerConfig(t *testing.T) {
 			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
 		},
 		{
+			name:    "an inherited dead letter sink can recover after the last subscriber attempt",
+			trigger: newTriggerWithSubscriber(testNamespace, testTriggerName, testBrokerName, "subscriber.example.com"),
+			broker: func() *eventingv1.Broker {
+				b := newReadyBroker(testNamespace, testBrokerName)
+				retry := int32(1)
+				b.Spec.Delivery = &eventingduckv1.DeliverySpec{Retry: &retry, DeadLetterSink: &duckv1.Destination{}}
+				return b
+			}(),
+			consumerName:   "test-consumer",
+			wantAckWait:    40 * time.Second,
+			wantMaxDeliver: -1,
+			wantAckPolicy:  nats.AckExplicitPolicy,
+			wantFilterSubj: "test-namespace.test-broker._knative_broker.>",
+		},
+		{
 			name: "custom retry count",
 			trigger: func() *eventingv1.Trigger {
 				retry := int32(5)
