@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -356,6 +357,19 @@ func TestReconcileFilterServiceCreate(t *testing.T) {
 	}
 }
 
+func TestOversizedNATSConfigMarksFilterFailedBeforeDeployment(t *testing.T) {
+	r := &Reconciler{natsConfigJSON: strings.Repeat("x", 128*1024)}
+	b := testBroker(testNamespace, testBrokerName)
+	err := r.reconcileFilterDeployment(testContext(), b, "TEST_STREAM", brokerconfig.DefaultBrokerConfig())
+	if !controller.IsPermanentError(err) {
+		t.Fatalf("expected a permanent configuration error, got %v", err)
+	}
+	cond := b.Status.GetCondition(eventingv1.BrokerConditionFilter)
+	if cond == nil || !cond.IsFalse() || cond.Reason != "NATSConfigTooLarge" || !strings.Contains(cond.Message, "tls.secret") {
+		t.Errorf("expected filter failure with a Secret reference suggestion, got %v", cond)
+	}
+}
+
 func TestReconcileFilterDeploymentCreate(t *testing.T) {
 	kube := kubefake.NewSimpleClientset()
 	r := &Reconciler{
@@ -367,11 +381,34 @@ func TestReconcileFilterDeploymentCreate(t *testing.T) {
 	}
 	b := testBroker(testNamespace, testBrokerName)
 
-	if err := r.reconcileFilterDeployment(testContext(), b, "TEST_STREAM", brokerconfig.DefaultBrokerConfig()); err != nil {
+	recorder := record.NewFakeRecorder(10)
+	ctx := controller.WithEventRecorder(testContext(), recorder)
+	cfg := brokerconfig.DefaultBrokerConfig()
+	cfg.Filter = &eventingv1alpha1.DeploymentTemplate{Env: []corev1.EnvVar{{Name: "NATS_URL", Value: "nats://ignored"}}}
+	if err := r.reconcileFilterDeployment(ctx, b, "TEST_STREAM", cfg); err != nil {
 		t.Fatalf("reconcileFilterDeployment() error: %v", err)
 	}
-	if _, gerr := kube.AppsV1().Deployments(testNamespace).Get(context.Background(), resources.FilterName(testBrokerName), metav1.GetOptions{}); gerr != nil {
-		t.Errorf("filter deployment not created: %v", gerr)
+	events := strings.Join(drainEvents(recorder), "\n")
+	if !strings.Contains(events, "Warning "+ReasonFilterEnvIgnored) || !strings.Contains(events, "NATS_URL") || strings.Contains(events, "nats://ignored") {
+		t.Errorf("expected a warning naming only the ignored variable, got %s", events)
+	}
+	created, err := kube.AppsV1().Deployments(testNamespace).Get(ctx, resources.FilterName(testBrokerName), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("filter deployment not created: %v", err)
+	}
+	r.deploymentLister = newDeploymentLister(created)
+	if err := r.reconcileFilterDeployment(ctx, b, "TEST_STREAM", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if events := drainEvents(recorder); len(events) != 0 {
+		t.Errorf("unexpected events on unchanged template: %v", events)
+	}
+	cfg.Filter.Env[0].Name = "NATS_CONFIG"
+	if err := r.reconcileFilterDeployment(ctx, b, "TEST_STREAM", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if events := strings.Join(drainEvents(recorder), "\n"); !strings.Contains(events, "NATS_CONFIG") {
+		t.Errorf("missing warning on changed conflict: %s", events)
 	}
 }
 
@@ -405,6 +442,7 @@ func TestReconcileFilterDeploymentUpdate(t *testing.T) {
 		filterImage:          "filter:latest",
 		filterServiceAccount: "dp-sa",
 		natsURL:              "nats://localhost:4222",
+		natsConfigJSON:       `{"url":"tls://nats.example:4222"}`,
 	}
 
 	if err := r.reconcileFilterDeployment(testContext(), testBroker(testNamespace, testBrokerName), "TEST_STREAM", brokerconfig.DefaultBrokerConfig()); err != nil {
@@ -416,6 +454,13 @@ func TestReconcileFilterDeploymentUpdate(t *testing.T) {
 	}
 	if len(got.Spec.Template.Spec.Containers) == 0 {
 		t.Error("deployment spec was not updated to the expected spec")
+	}
+	envValues := make(map[string]string)
+	for _, env := range got.Spec.Template.Spec.Containers[0].Env {
+		envValues[env.Name] = env.Value
+	}
+	if got, want := envValues["NATS_CONFIG"], r.natsConfigJSON; got != want {
+		t.Errorf("NATS_CONFIG = %q, want controller snapshot %q", got, want)
 	}
 }
 

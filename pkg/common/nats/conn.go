@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"knative.dev/pkg/logging"
@@ -39,11 +40,6 @@ import (
 	"knative.dev/eventing-natss/pkg/common/constants"
 )
 
-const (
-	defaultReconnectJitter    = time.Duration(100) * time.Millisecond
-	defaultReconnectJitterTLS = time.Duration(1000) * time.Millisecond
-)
-
 var (
 	ErrBadCredentialFileOption = errors.New("bad auth.credentialFile option")
 	ErrBadMTLSOption           = errors.New("bad auth.tls option")
@@ -53,36 +49,15 @@ var (
 // NewNatsConnFromURL creates a NATS connection using just the URL.
 // This is useful when the NATS URL is passed via environment variable.
 func NewNatsConnFromURL(ctx context.Context, url string) (*nats.Conn, error) {
-	logger := logging.FromContext(ctx)
-
-	if url == "" {
-		url = constants.DefaultNatsURL
-	}
-
-	opts := []nats.Option{
+	return NewNatsConnWithSecrets(ctx, commonconfig.EventingNatsConfig{URL: url}, nil,
 		nats.Name("kn jsm broker component"),
-		nats.DisconnectErrHandler(func(conn *nats.Conn, err error) {
-			logger.Warnf("Disconnected from NATS: err=%v", err)
-		}),
-		nats.ReconnectHandler(func(nc *nats.Conn) {
-			logger.Infof("Reconnected to NATS [%s]", nc.ConnectedUrl())
-		}),
 		nats.ClosedHandler(func(nc *nats.Conn) {
-			logger.Warnf("NATS connection closed")
+			logging.FromContext(ctx).Warnf("NATS connection closed unexpectedly: %v", nc.LastError())
 		}),
-	}
-
-	return nats.Connect(url, opts...)
+	)
 }
 
 func NewNatsConn(ctx context.Context, config commonconfig.EventingNatsConfig) (*nats.Conn, error) {
-	logger := logging.FromContext(ctx)
-
-	url := config.URL
-	if url == "" {
-		url = constants.DefaultNatsURL
-	}
-
 	// Try to get config from injection, fall back to in-cluster config
 	cfg := injection.GetConfig(ctx)
 	if cfg == nil {
@@ -98,9 +73,55 @@ func NewNatsConn(ctx context.Context, config commonconfig.EventingNatsConfig) (*
 		return nil, err
 	}
 
-	secrets := coreV1Client.Secrets(getNamespace(ctx))
+	// The controllers, ingress and dispatcher rely on a process restart after NATS exhausts its retries.
+	return NewNatsConnWithSecrets(ctx, config, coreV1Client.Secrets(getNamespace(ctx)),
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			logging.FromContext(ctx).Fatalf("NATS connection closed unexpectedly: %v", nc.LastError())
+		}),
+	)
+}
 
-	opts := []nats.Option{nats.Name("kn jsm dispatcher")}
+// NewNatsConnWithSecrets creates a NATS connection using the supplied Secret
+// client for credential, client certificate, and root CA references. The
+// caller owns the response to terminal connection failures.
+func NewNatsConnWithSecrets(ctx context.Context, config commonconfig.EventingNatsConfig, secrets clientsetcorev1.SecretInterface, additionalOptions ...nats.Option) (*nats.Conn, error) {
+	logger := logging.FromContext(ctx)
+
+	url := config.URL
+	if url == "" {
+		url = constants.DefaultNatsURL
+	}
+
+	// Start at most one observer per connection, only while retrying.
+	var observing atomic.Bool
+	observeRetries := func(conn *nats.Conn) {
+		if observing.CompareAndSwap(false, true) {
+			go func() {
+				defer observing.Store(false)
+				logReconnectErrors(ctx, conn)
+			}()
+		}
+	}
+
+	opts := []nats.Option{
+		nats.Name("kn jsm dispatcher"),
+		nats.NoCallbacksAfterClientClose(),
+		nats.ConnectHandler(func(conn *nats.Conn) {
+			logger.Infof("Connected to NATS [%s]", conn.ConnectedAddr())
+		}),
+		nats.DisconnectErrHandler(func(conn *nats.Conn, err error) {
+			if err != nil {
+				logger.Warnf("Disconnected from NATS: %v", err)
+			}
+			observeRetries(conn)
+		}),
+		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) {
+			logger.Warnf("Failed to reconnect to NATS: %v", err)
+		}),
+		nats.ReconnectHandler(func(conn *nats.Conn) {
+			logger.Infof("Reconnected to NATS [%s]", conn.ConnectedAddr())
+		}),
+	}
 
 	if config.Auth != nil {
 		o, err := buildAuthOption(ctx, *config.Auth, secrets)
@@ -120,43 +141,49 @@ func NewNatsConn(ctx context.Context, config commonconfig.EventingNatsConfig) (*
 		opts = append(opts, o)
 	}
 
-	// reconnection options
-	if config.ConnOpts != nil && config.ConnOpts.RetryOnFailedConnect {
-		reconnectWait := time.Duration(config.ConnOpts.ReconnectWaitMilliseconds) * time.Millisecond
-		reconnectJitter := defaultJitterIfEmpty(config.ConnOpts.ReconnectJitterMilliseconds, defaultReconnectJitter)
-		reconnectJitterTLS := defaultJitterIfEmpty(config.ConnOpts.ReconnectJitterTLSMilliseconds, defaultReconnectJitterTLS)
-
-		logger.Infof("Configuring retries: %#v", config.ConnOpts)
-		opts = append(opts, nats.RetryOnFailedConnect(config.ConnOpts.RetryOnFailedConnect))
-		opts = append(opts, nats.ReconnectWait(reconnectWait))
-		opts = append(opts, nats.MaxReconnects(config.ConnOpts.MaxReconnects))
-		opts = append(opts, nats.CustomReconnectDelay(func(attempts int) time.Duration {
-			if (config.ConnOpts.MaxReconnects - attempts) < 0 {
-				logger.Fatalf("Failed to recconect to Nats, no attempts left")
-			}
-			logger.Debugf("Reconnect attempts left: %d", config.ConnOpts.MaxReconnects-attempts)
-			return reconnectWait
-		}))
-		opts = append(opts, nats.ReconnectJitter(reconnectJitter, reconnectJitterTLS))
-		opts = append(opts, nats.DisconnectErrHandler(func(conn *nats.Conn, err error) {
-			logger.Warnf("Disconnected from JSM: err=%v", err)
-			logger.Warnf("Disconnected from JSM: will attempt reconnects for %d", config.ConnOpts.MaxReconnects)
-		}))
-		opts = append(opts, nats.ReconnectHandler(func(nc *nats.Conn) {
-			logger.Infof("Reconnected to JSM [%s]", nc.ConnectedUrl())
-		}))
-		opts = append(opts, nats.ClosedHandler(func(nc *nats.Conn) {
-			logger.Fatal("Exiting, no JSM servers available")
-		}))
+	if c := config.ConnOpts; c != nil {
+		opts = append(opts,
+			nats.RetryOnFailedConnect(c.RetryOnFailedConnect),
+			nats.MaxReconnects(c.MaxReconnects),
+			nats.ReconnectWait(time.Duration(c.ReconnectWaitMilliseconds)*time.Millisecond),
+			nats.ReconnectJitter(
+				time.Duration(c.ReconnectJitterMilliseconds)*time.Millisecond,
+				time.Duration(c.ReconnectJitterTLSMilliseconds)*time.Millisecond,
+			),
+		)
 	}
-	return nats.Connect(url, opts...)
+	conn, err := nats.Connect(url, append(opts, additionalOptions...)...)
+	if err != nil {
+		return nil, err
+	}
+	if conn.IsReconnecting() {
+		observeRetries(conn)
+	}
+	return conn, nil
 }
 
-func defaultJitterIfEmpty(jitter int, defaultValue time.Duration) time.Duration {
-	if jitter == 0 {
-		return defaultValue
+// ReconnectErrHandler reports dial failures only. Sample LastError between
+// retries for handshake errors, including during the initial connection.
+// nats.go can overwrite the last failure when it exhausts the server pool.
+func logReconnectErrors(ctx context.Context, conn *nats.Conn) {
+	interval := min(250*time.Millisecond, max(10*time.Millisecond, conn.Opts.ReconnectWait/2))
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var last string
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !conn.IsReconnecting() {
+				return
+			}
+			if err := conn.LastError(); err != nil && !errors.Is(err, nats.ErrNoServers) && err.Error() != last {
+				last = err.Error()
+				logging.FromContext(ctx).Warnf("NATS connection retry failed: %v", err)
+			}
+		}
 	}
-	return time.Duration(jitter) * time.Millisecond
 }
 
 func buildAuthOption(ctx context.Context, config commonconfig.ENConfigAuth, secrets clientsetcorev1.SecretInterface) ([]nats.Option, error) {

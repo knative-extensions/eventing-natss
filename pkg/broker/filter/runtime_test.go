@@ -37,7 +37,6 @@ func (f consumerShutdownFunc) Shutdown(ctx context.Context) error {
 type runtimeNATSConnection struct {
 	mu           sync.RWMutex
 	status       nats.Status
-	closed       []chan nats.Status
 	recorder     *lifecycleRecorder
 	drainErr     error
 	closeOnDrain bool
@@ -49,27 +48,10 @@ func (c *runtimeNATSConnection) Status() nats.Status {
 	return c.status
 }
 
-// StatusChanged only supports the CLOSED notification used by drainNATS.
-func (c *runtimeNATSConnection) StatusChanged(...nats.Status) chan nats.Status {
-	ch := make(chan nats.Status, 1)
-	c.mu.Lock()
-	c.closed = append(c.closed, ch)
-	c.mu.Unlock()
-	return ch
-}
-
 func (c *runtimeNATSConnection) setStatus(status nats.Status) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status = status
-	if status == nats.CLOSED {
-		for _, ch := range c.closed {
-			select {
-			case ch <- status:
-			default:
-			}
-		}
-	}
 }
 
 func (c *runtimeNATSConnection) Drain() error {
@@ -155,6 +137,28 @@ func TestRuntimeReadinessReflectsNATSState(t *testing.T) {
 	}
 }
 
+func TestRuntimeLivenessDoesNotWaitForReconnectDial(t *testing.T) {
+	runtime := NewRuntime(context.Background())
+	conn := &runtimeNATSConnection{status: nats.RECONNECTING}
+	runtime.Attach(nil, conn)
+	// nats.go holds its lock across a dial and TLS handshake.
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	response := make(chan int, 1)
+	go func() { response <- runtimeProbeStatus(runtime.LivenessHandler()) }()
+	if got := receiveWithin(t, response, "liveness blocked on the dial"); got != http.StatusOK {
+		t.Errorf("liveness during dial = %d, want %d", got, http.StatusOK)
+	}
+}
+
+func TestRuntimeLivenessRejectsClosureBeforeAttach(t *testing.T) {
+	runtime := NewRuntime(context.Background())
+	runtime.Attach(nil, &runtimeNATSConnection{status: nats.CLOSED})
+	if got := runtimeProbeStatus(runtime.LivenessHandler()); got != http.StatusInternalServerError {
+		t.Errorf("already closed liveness = %d, want %d", got, http.StatusInternalServerError)
+	}
+}
+
 func TestRuntimeLivenessAllowsReconnectButRejectsClosedAndShutdown(t *testing.T) {
 	signalCtx, cancelSignal := context.WithCancel(context.Background())
 	runtime := NewRuntime(signalCtx)
@@ -165,8 +169,10 @@ func TestRuntimeLivenessAllowsReconnectButRejectsClosedAndShutdown(t *testing.T)
 		t.Errorf("reconnecting liveness = %d, want %d", got, http.StatusOK)
 	}
 	conn.setStatus(nats.CLOSED)
-	if got := runtimeProbeStatus(runtime.LivenessHandler()); got != http.StatusInternalServerError {
-		t.Errorf("closed liveness = %d, want %d", got, http.StatusInternalServerError)
+	for range 3 {
+		if got := runtimeProbeStatus(runtime.LivenessHandler()); got != http.StatusInternalServerError {
+			t.Errorf("closed liveness = %d, want %d", got, http.StatusInternalServerError)
+		}
 	}
 	conn.setStatus(nats.CONNECTED)
 	cancelSignal()

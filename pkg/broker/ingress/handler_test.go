@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	natstest "github.com/nats-io/nats-server/v2/test"
@@ -530,7 +531,7 @@ func TestReadinessChecker(t *testing.T) {
 	s := runBasicJetStreamServer(t)
 	defer s.Shutdown()
 
-	nc, err := nats.Connect(s.ClientURL())
+	nc, err := nats.Connect(s.ClientURL(), nats.MaxReconnects(-1))
 	if err != nil {
 		t.Fatalf("Failed to connect: %v", err)
 	}
@@ -546,6 +547,7 @@ func TestReadinessChecker(t *testing.T) {
 	handler := NewHandler(HandlerConfig{
 		Logger:    logger,
 		JetStream: js,
+		NATSConn:  nc,
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/readyz", nil)
@@ -555,6 +557,24 @@ func TestReadinessChecker(t *testing.T) {
 
 	if w.Code != http.StatusOK {
 		t.Errorf("Status code = %v, want %v", w.Code, http.StatusOK)
+	}
+
+	reconnecting := nc.StatusChanged(nats.RECONNECTING)
+	s.Shutdown()
+	select {
+	case <-reconnecting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("NATS did not start reconnecting")
+	}
+	w = httptest.NewRecorder()
+	handler.ReadinessChecker()(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("readiness while reconnecting = %d, want 503", w.Code)
+	}
+	w = httptest.NewRecorder()
+	handler.LivenessChecker()(w, req)
+	if w.Code != http.StatusOK {
+		t.Errorf("liveness while reconnecting = %d, want 200", w.Code)
 	}
 }
 

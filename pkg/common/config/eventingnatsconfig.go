@@ -17,6 +17,10 @@ limitations under the License.
 package config
 
 import (
+	"encoding/json"
+	"time"
+
+	"github.com/nats-io/nats.go"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -65,14 +69,24 @@ type ENConfigRootCA struct {
 }
 
 type ConnOpts struct {
-	// MaxReconnects how many attempts to reconnect
-	MaxReconnects int `json:"maxReconnects,omitempty"`
-	// RetryOnFailedConnect should retry on failed reconnect
-	RetryOnFailedConnect bool `json:"retryOnFailedConnect,omitempty"`
-	// ReconnectWaitMilliseconds time between reconnects in milliseconds
-	ReconnectWaitMilliseconds int `json:"reconnectWaitMilliseconds,omitempty"`
-	// ReconnectJitterMilliseconds Option to set the upper bound of a random delay added ReconnectWait
-	ReconnectJitterMilliseconds int `json:"reconnectJitterMilliseconds,omitempty"`
-	// ReconnectJitterTLSMilliseconds Option to set the upper bound of a random delay added ReconnectWait
-	ReconnectJitterTLSMilliseconds int `json:"reconnectJitterTLSMilliseconds,omitempty"`
+	// MaxReconnects limits attempts per server. Zero drops a disconnected server from the pool. A negative value removes the limit.
+	MaxReconnects int `json:"maxReconnects"`
+	// RetryOnFailedConnect also retries a failed initial connection.
+	RetryOnFailedConnect           bool `json:"retryOnFailedConnect,omitempty"`
+	ReconnectWaitMilliseconds      int  `json:"reconnectWaitMilliseconds"`
+	ReconnectJitterMilliseconds    int  `json:"reconnectJitterMilliseconds"`
+	ReconnectJitterTLSMilliseconds int  `json:"reconnectJitterTLSMilliseconds"`
+}
+
+// UnmarshalJSON keeps the NATS defaults for omitted fields. Explicit zeros
+// must survive the controller's JSON round trip to the filter.
+func (o *ConnOpts) UnmarshalJSON(data []byte) error {
+	type options ConnOpts
+	*o = ConnOpts{
+		MaxReconnects:                  nats.DefaultMaxReconnect,
+		ReconnectWaitMilliseconds:      int(nats.DefaultReconnectWait / time.Millisecond),
+		ReconnectJitterMilliseconds:    int(nats.DefaultReconnectJitter / time.Millisecond),
+		ReconnectJitterTLSMilliseconds: int(nats.DefaultReconnectJitterTLS / time.Millisecond),
+	}
+	return json.Unmarshal(data, (*options)(o))
 }

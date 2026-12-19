@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/kelseyhightower/envconfig"
 	"go.uber.org/zap"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/tools/cache"
 
 	"k8s.io/apimachinery/pkg/types"
@@ -112,6 +114,10 @@ func NewController(
 	if err != nil {
 		logger.Fatalw("Failed to create JetStream context", zap.Error(err))
 	}
+	natsConfigJSON, err := json.Marshal(natsConfig)
+	if err != nil {
+		logger.Fatalw("Failed to serialize NATS configuration for filters", zap.Error(err))
+	}
 
 	// Get informers
 	brokerInformer := brokerinformer.Get(ctx)
@@ -141,7 +147,8 @@ func NewController(
 
 		js: js,
 
-		natsURL: natsConfig.URL,
+		natsURL:        natsConfig.URL,
+		natsConfigJSON: string(natsConfigJSON),
 
 		filterImage:          env.FilterImage,
 		filterServiceAccount: env.FilterServiceAccount,
@@ -158,8 +165,9 @@ func NewController(
 	r.uriResolver = resolver.NewURIResolverFromTracker(ctx, impl.Tracker)
 
 	// Set up event handlers for Broker resources
+	brokerClass := pkgreconciler.AnnotationFilterFunc(broker.ClassAnnotationKey, constants.BrokerClassName, false /*allowUnset*/)
 	brokerInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
-		FilterFunc: pkgreconciler.AnnotationFilterFunc(broker.ClassAnnotationKey, constants.BrokerClassName, false /*allowUnset*/),
+		FilterFunc: brokerClass,
 		Handler:    controller.HandleAll(impl.Enqueue),
 	})
 
@@ -171,6 +179,11 @@ func NewController(
 		FilterFunc: controller.FilterControllerGK(eventingv1.Kind("Broker")),
 		Handler:    controller.HandleAll(impl.EnqueueControllerOf),
 	})
+
+	// The shared ingress has no Broker owner. Its readiness affects every NATS Broker.
+	deploymentInformer.Informer().AddEventHandler(ingressAvailabilityHandler(env.IngressNamespace, env.IngressServiceName, func() {
+		impl.FilteredGlobalResync(brokerClass, brokerInformer.Informer())
+	}))
 
 	// Watch services owned by brokers (for filter services)
 	serviceInformer.Informer().AddEventHandler(cache.FilteringResourceEventHandler{
@@ -185,6 +198,24 @@ func NewController(
 	logger.Info("NATS JetStream Broker controller initialized")
 
 	return impl
+}
+
+// Crossing the zero-ready-replicas threshold is an add or delete for the
+// filtered handler. Scaling a healthy Deployment doesn't require a resync.
+func ingressAvailabilityHandler(namespace, name string, resync func()) cache.ResourceEventHandler {
+	return cache.FilteringResourceEventHandler{
+		FilterFunc: func(obj any) bool {
+			if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tombstone.Obj
+			}
+			d, ok := obj.(*appsv1.Deployment)
+			return ok && d.Namespace == namespace && d.Name == name && d.Status.ReadyReplicas > 0
+		},
+		Handler: cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(any) { resync() },
+			DeleteFunc: func(any) { resync() },
+		},
+	}
 }
 
 // enqueueBrokersOfBrokerConfig returns a handler that enqueues the brokers
