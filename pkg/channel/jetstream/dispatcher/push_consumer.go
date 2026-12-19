@@ -31,6 +31,7 @@ import (
 	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
 	"knative.dev/eventing/pkg/observability"
 	eventingtracing "knative.dev/eventing/pkg/tracing"
@@ -55,14 +56,14 @@ type PushConsumer struct {
 	dispatchDuration metric.Float64Histogram
 	tracer           trace.Tracer
 
-	jsSub            *nats.Subscription
-	natsConsumerInfo *nats.ConsumerInfo
+	jsSub *nats.Subscription
 
 	logger *zap.SugaredLogger
 	ctx    context.Context
 
-	mu     sync.Mutex
-	closed bool
+	cancelDeadLetter context.CancelCauseFunc
+	mu               sync.Mutex
+	closed           bool
 }
 
 func (c *PushConsumer) ConsumerType() ConsumerType {
@@ -70,9 +71,12 @@ func (c *PushConsumer) ConsumerType() ConsumerType {
 }
 
 func (c *PushConsumer) UpdateSubscription(_ *ChannelConfig, sub Subscription) {
-	//// wait for any pending messages to be processed with the old subscription
-	//c.subMu.Lock()
-	//defer c.subMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sub.ackWait == 0 {
+		sub.ackWait = c.sub.ackWait
+		sub.renewalWindow = c.sub.renewalWindow
+	}
 	c.sub = sub
 }
 
@@ -84,6 +88,9 @@ func (c *PushConsumer) Close() error {
 	}
 
 	c.closed = true
+	if c.cancelDeadLetter != nil {
+		c.cancelDeadLetter(ErrConsumerClosed)
+	}
 
 	// TODO: should we wait for messages to finish and c.jsSub.IsValid() to return false?
 	return c.jsSub.Drain()
@@ -98,11 +105,11 @@ func (c *PushConsumer) MsgHandler(msg *nats.Msg) {
 	}()
 }
 
-// doHandle forwards the received event to the subscriber, the return has three outcomes:
-// - Ack (includes `nil`): the event was successfully delivered to the subscriber
-// - Nack: the event was not delivered to the subscriber, but it can be retried
-// - any other error: the event should be terminated and not retried
 func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
+	c.mu.Lock()
+	sub := c.sub
+	c.mu.Unlock()
+
 	logger := logging.FromContext(ctx)
 
 	if logger.Desugar().Core().Enabled(zap.DebugLevel) {
@@ -128,8 +135,8 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 		ctx,
 		eventingtracing.SubscriptionMessagingDestination(
 			types.NamespacedName{
-				Name:      c.sub.Name,
-				Namespace: c.sub.Namespace,
+				Name:      sub.Name,
+				Namespace: sub.Namespace,
 			},
 		),
 		"send",
@@ -137,7 +144,7 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 	ctx = observability.WithMinimalEventLabels(ctx, event)
 
 	ctx = tracing.ParseSpanContext(ctx, event)
-	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(c.sub.UID))
+	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(sub.UID))
 	defer func() {
 		if span.IsRecording() {
 			// add full event labels here so that they only populate the span, and not any metrics
@@ -150,16 +157,17 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 
 	te := TypeExtractorTransformer("")
 
+	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait, sub.renewalWindow)
 	dispatchExecutionInfo, err := SendMessage(
 		c.dispatcher,
 		ctx,
 		message,
-		c.sub.Subscriber,
-		c.natsConsumerInfo.Config.AckWait,
+		sub.Subscriber,
+		sub.ackWait,
 		msg,
-		WithReply(c.sub.Reply),
-		WithDeadLetterSink(c.sub.DeadLetter),
-		WithRetryConfig(c.sub.RetryConfig),
+		WithReply(sub.Reply.DeepCopy()),
+		WithDeadLetterSink(sub.DeadLetter.DeepCopy()),
+		WithRetryConfig(sub.RetryConfig),
 		WithTransformers(&te),
 		WithHeader(additionalHeaders),
 	)

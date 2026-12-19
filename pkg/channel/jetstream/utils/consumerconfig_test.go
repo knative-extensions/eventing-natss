@@ -29,6 +29,26 @@ import (
 	"knative.dev/eventing/pkg/kncloudevents"
 )
 
+func TestCalcRequestTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		ackWait time.Duration
+		want    time.Duration
+	}{
+		{-time.Second, 30 * time.Second},
+		{0, 30 * time.Second},
+		{time.Nanosecond, time.Nanosecond},
+		{150 * time.Millisecond, 75 * time.Millisecond},
+		{200 * time.Millisecond, 100 * time.Millisecond},
+		{30 * time.Second, 29800 * time.Millisecond},
+	} {
+		for _, attempt := range []int{1, 3} {
+			if got := CalcRequestTimeout(attempt, tc.ackWait); got != tc.want {
+				t.Errorf("CalcRequestTimeout(%d, %v) = %v, want %v", attempt, tc.ackWait, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestCalculateNakDelayForRetryNumber(t *testing.T) {
 	delay := "PT1S"
 	backoffMax := "PT2S"
