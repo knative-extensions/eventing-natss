@@ -56,6 +56,7 @@ func ClientCert(secret *v1.Secret) nats.Option {
 			o.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
 
+		o.Secure = true
 		o.TLSConfig.Certificates = []tls.Certificate{cert}
 
 		if caCert, ok := secret.Data[TLSCaCertKey]; ok {
@@ -88,6 +89,7 @@ func RootCA(caBundle []byte) nats.Option {
 			return fmt.Errorf("failed to parse root certificate from caBundle")
 		}
 
+		o.Secure = true
 		return nil
 	}
 }
