@@ -1482,3 +1482,44 @@ func TestConcurrentTriggerSubscriptionLifecycle(t *testing.T) {
 		t.Fatalf("NATS subscriptions after deletion = %d, want %d", got, initialSubscriptions)
 	}
 }
+
+func TestFetchResumesAfterConsumerRecreation(t *testing.T) {
+	server := natsTesting.RunBasicJetstreamServer()
+	t.Cleanup(func() { natsTesting.ShutdownJSServerAndRemoveStorage(t, server) })
+	conn, js := natsTesting.JsClient(t, server)
+	t.Cleanup(conn.Close)
+	const ns, brokerName, uid = "default", "broker", "recreated"
+	stream, consumer := setupStreamAndConsumer(t, js, ns, brokerName, uid)
+	received := make(chan string, 2)
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Get("Ce-Id")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(sub.Close)
+	// Keep the pull alive well beyond the deletion and retry checks. A
+	// timeout alone cannot account for another pull within four seconds.
+	manager := newConsumerManagerForTest(t, conn, js, &ConsumerManagerConfig{FetchBatchSize: 1, FetchTimeout: 30 * time.Second})
+	t.Cleanup(func() { require.NoError(t, manager.Close()) })
+	uri, err := apis.ParseURL(sub.URL)
+	require.NoError(t, err)
+	trigger := makeTriggerWithUID(ns, "trigger", brokerName, uid)
+	require.NoError(t, manager.SubscribeTrigger(trigger, makeTestBrokerForNats(ns, brokerName), duckv1.Addressable{URL: uri}, nil, nil, nil, nil))
+	// Force the server to reject an outstanding pull with Consumer Deleted.
+	require.Eventually(t, func() bool {
+		info, err := js.ConsumerInfo(stream, consumer)
+		return err == nil && info.NumWaiting == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	info, err := js.ConsumerInfo(stream, consumer)
+	require.NoError(t, err)
+	require.NoError(t, js.DeleteConsumer(stream, consumer))
+	// Leave the durable absent across multiple pull attempts. Without
+	// a consumer, those requests receive No Responders.
+	sent := conn.Stats().OutMsgs
+	require.Eventually(t, func() bool {
+		return conn.Stats().OutMsgs >= sent+2
+	}, 4*time.Second, 20*time.Millisecond)
+	_, err = js.AddConsumer(stream, &info.Config)
+	require.NoError(t, err)
+	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName(ns, brokerName), "after-recreation")
+	require.Equal(t, "after-recreation", receiveWithin(t, received, "filter stopped pulling after consumer recreation"))
+}

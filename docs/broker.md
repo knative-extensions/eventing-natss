@@ -490,6 +490,8 @@ After all retries are exhausted, if a dead letter sink is configured, the event 
    kubectl logs -l eventing.knative.dev/role=filter -n <namespace>
    ```
 
+If a Trigger's JetStream consumer is deleted, the filter keeps pulling by its durable name. The Trigger controller does not watch JetStream for deletions. Delivery resumes when the controller next reconciles the Trigger and recreates the consumer, for example after a Trigger or Broker change or an informer resync. A new consumer starts with events published after its creation. It cannot recover the previous consumer's pending deliveries or events published while it was absent.
+
 ### High latency or low throughput
 
 1. Increase `CONSUMER_FETCH_BATCH_SIZE` (or the trigger annotation) to fetch more messages per round-trip
