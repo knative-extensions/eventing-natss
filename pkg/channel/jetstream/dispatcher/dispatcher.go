@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"knative.dev/eventing-natss/pkg/apis/messaging/v1alpha1"
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	commonce "knative.dev/eventing-natss/pkg/common/cloudevents"
 	commonerr "knative.dev/eventing-natss/pkg/common/error"
 	"knative.dev/eventing-natss/pkg/tracing"
@@ -280,13 +281,14 @@ func (d *Dispatcher) bindPushConsumer(ctx context.Context, config ChannelConfig,
 		channelNamespace: config.Namespace,
 		channelName:      config.Name,
 		logger:           logging.FromContext(ctx),
-		ctx:              ctx,
 		tracer:           otel.GetTracerProvider().Tracer(scopeName),
 		dispatchDuration: duration,
 	}
+	push.ctx, push.cancelDeadLetter = jsutils.WithDeadLetterCancel(ctx)
 	push.jsSub, err = d.js.QueueSubscribe(info.Config.DeliverSubject, info.Config.DeliverGroup, push.MsgHandler,
 		nats.Bind(info.Stream, info.Name), nats.ManualAck())
 	if err != nil {
+		push.cancelDeadLetter(err)
 		return nil, fmt.Errorf("bind push consumer %s: %w", info.Name, err)
 	}
 	return push, nil

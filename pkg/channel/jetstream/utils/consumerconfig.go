@@ -92,29 +92,17 @@ func ConvertReplayPolicy(in v1alpha1.ReplayPolicy, def nats.ReplayPolicy) nats.R
 	return def
 }
 
-func CalcRequestTimeout(numDelivered int, ackWait time.Duration) time.Duration {
-	const jitter = time.Millisecond * 200
+const defaultRequestTimeout = 30 * time.Second
 
-	// if previous deliveries were explicitly nacked earlier than the deadline, then our actual deadline will be earlier
-	// than the deadline above
-	ackDeadlineFromNow := ackWait - jitter
-
-	//meta, err := msg.Metadata()
-	//if err != nil {
-	//	return ackDeadlineFromNow
-	//}
-
-	// if each delivery has timed out, then multiplying the number of deliveries by the ack wait will give us the
-	// duration from publish which this attempt will be ack-waited
-	ackDurationFromPublish := time.Duration(numDelivered) * ackWait
-
-	// the deadline is the published timestamp plus our duration calculated above
-	deadline := ackDurationFromPublish - jitter
-
-	if deadline > ackDeadlineFromNow {
-		deadline = ackDeadlineFromNow
+// CalcRequestTimeout reserves time to settle a delivery before AckWait expires.
+// Every redelivery has its own window. A nonpositive HTTP timeout would let a
+// stalled subscriber hold a delivery slot forever while progress is renewed.
+func CalcRequestTimeout(_ int, ackWait time.Duration) time.Duration {
+	const margin = 200 * time.Millisecond
+	if ackWait <= 0 {
+		return defaultRequestTimeout
 	}
-	return deadline
+	return ackWait - min(margin, ackWait/2)
 }
 
 // CalculateNakDelayForRetryNumber calculates the NAK delay for a JetStream

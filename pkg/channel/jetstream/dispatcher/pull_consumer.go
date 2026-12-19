@@ -35,6 +35,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/types"
 
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
 
 	"github.com/nats-io/nats.go"
@@ -243,6 +244,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) {
 	sub := c.sub
 	c.subMu.RUnlock()
 
+	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait)
 	ctx, finish := context.WithTimeout(ctx, sub.ackWait)
 	defer finish()
 

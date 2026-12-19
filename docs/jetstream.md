@@ -196,6 +196,32 @@ or 429, or cannot be reached, as the
 defines. Other non-2xx responses are not retried; if a dead letter sink is
 configured, the event is sent there right away.
 
+After a subscriber failure, the dead letter sink gets its own attempts using
+the configured retry count, backoff and request timeout. If no timeout is
+configured, the dispatcher reserves up to 200 ms of the acknowledgement
+window for settling the event. For example, an `ackWait` of 150 ms gives
+each HTTP request 75 ms.
+
+With `retry: 3`, a subscriber returning 503 receives four requests.
+If the subscriber returns 400, it receives one. In either case, a sink returning
+503 receives four requests. A non-retriable sink response ends delivery immediately.
+
+The dispatcher keeps the original event pending during these attempts, including
+backoff. With a dead letter sink, the dispatcher enforces the subscriber limit
+instead of letting JetStream discard an interrupted delivery at that limit.
+If the dispatcher stops, JetStream can redeliver the event. Deleting the
+Subscription stops sink retries and deletes its consumer, so pending events
+can no longer be redelivered to that Subscription. JetStream counts deliveries, including
+ones interrupted before the HTTP request starts. A redelivery within the
+subscriber budget can repeat the subscriber request. Once that budget is spent,
+the dispatcher sends the event directly to the sink with `knativeerrorcode: -1`
+because JetStream does not store the previous HTTP response. If an
+acknowledgement is lost, the sink may receive an event that the subscriber
+already accepted or a duplicate of a previous sink delivery. If the dispatcher cannot
+create the sink request, it retries setup once in the same delivery before
+terminating a persistent setup failure. This behavior applies to
+subscriber failures. Reply forwarding happens after the subscriber is acknowledged.
+
 ## `NatsJetStreamChannel` CRD
 
 ```yaml

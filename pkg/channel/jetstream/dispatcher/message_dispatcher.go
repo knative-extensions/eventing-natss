@@ -18,17 +18,20 @@ package dispatcher
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/otel/trace"
 
 	"knative.dev/pkg/apis"
 
-	"github.com/cloudevents/sdk-go/v2/protocol"
 	"go.uber.org/zap"
 	"knative.dev/eventing/pkg/kncloudevents"
+	"knative.dev/eventing/pkg/kncloudevents/attributes"
 	"knative.dev/pkg/logging"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -118,6 +121,7 @@ func SendMessage(dispatcher *kncloudevents.Dispatcher, ctx context.Context, mess
 		}
 	}
 
+	ctx = jsutils.WithDeliveryContext(ctx, ackWait)
 	return send(dispatcher, ctx, message, destination, ackWait, msg, config)
 }
 
@@ -134,7 +138,13 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		}
 	}()
 
-	if destination.URL == nil {
+	// A reply-only Subscription delivers the original event to the reply
+	// endpoint. Its absence of a subscriber is not a delivery failure.
+	if destination.URL == nil && config.reply != nil && config.reply.URL != nil {
+		destination = *config.reply
+		config.reply = nil
+	}
+	if destination.URL == nil && config.deadLetterSink == nil {
 		return dispatchExecutionInfo, fmt.Errorf("can not dispatch message to nil destination.URL")
 	}
 
@@ -143,8 +153,7 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 	config.reply = sanitizeAddressable(config.reply)
 	config.deadLetterSink = sanitizeAddressable(config.deadLetterSink)
 
-	var noRetires = kncloudevents.NoRetries()
-	var lastTry bool
+	subscriberConfig := kncloudevents.NoRetries()
 
 	retryNumber, err := numDelivered(msg)
 	if err != nil {
@@ -152,13 +161,11 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		logger.Errorw("failed to get nats message metadata, assuming it is 1", zap.Error(err))
 	}
 
-	if config.retryConfig != nil && retryNumber <= config.retryConfig.RetryMax {
-		lastTry = false
-	} else {
-		lastTry = true
+	maxRetries := 0
+	if config.retryConfig != nil {
+		maxRetries = config.retryConfig.RetryMax
 	}
-
-	// send to destination
+	lastTry := retryNumber > maxRetries
 
 	// Add `Prefer: reply` header no matter if a reply destination is provided. Discussion: https://github.com/knative/eventing/pull/5764
 	additionalHeadersForDestination := http.Header{}
@@ -167,40 +174,86 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 	}
 	additionalHeadersForDestination.Set("Prefer", "reply")
 
-	noRetires.RequestTimeout = jsutils.CalcRequestTimeout(retryNumber, ackWait)
-
-	ctx, responseMessage, dispatchExecutionInfo, err := executeRequest(dispatcher, ctx, destination, message, additionalHeadersForDestination, &noRetires, config.oidcServiceAccount, config.transformers)
+	subscriberConfig.RequestTimeout = jsutils.CalcRequestTimeout(retryNumber, ackWait)
+	// A slow final subscriber request can use the entire acknowledgement
+	// window. Keep the same heartbeat running across the handoff to the sink.
+	var dlsCtx context.Context
+	var startErr error
+	var stop func()
+	if config.deadLetterSink != nil {
+		// Draining push subscriptions can still have queued subscriber
+		// requests after sink retries have been explicitly canceled.
+		dlsCtx, stop, startErr = jsutils.StartDelivery(ctx, msg)
+	}
+	var responseMessage binding.Message
+	recovering := config.deadLetterSink != nil && retryNumber-1 > maxRetries
+	if destination.URL == nil {
+		// There is no endpoint to retry. Route the original event to the sink
+		// even when the consumer has unlimited redeliveries.
+		destination.URL = &apis.URL{}
+		err = errors.New("missing subscriber URL")
+		dispatchExecutionInfo.ResponseCode = kncloudevents.NoResponse
+		dispatchExecutionInfo.ResponseBody = []byte(err.Error())
+	} else if recovering {
+		// JetStream retains the event, but not the previous HTTP response.
+		// Never repeat an exhausted subscriber request during recovery.
+		err = errors.New("JetStream delivery limit reached without an acknowledgement")
+		dispatchExecutionInfo.ResponseCode = kncloudevents.NoResponse
+		dispatchExecutionInfo.ResponseBody = []byte(err.Error())
+	} else {
+		ctx, responseMessage, dispatchExecutionInfo, err = executeRequest(dispatcher, ctx, destination, message, additionalHeadersForDestination, &subscriberConfig, config.oidcServiceAccount, config.transformers)
+	}
 	retriable := err != nil && jsutils.IsRetriableStatusCode(dispatchExecutionInfo.ResponseCode)
 
-	// Keep the message pending until its dead letter delivery succeeds.
+	// Finish the dead letter retries before settling the original message.
 	if err != nil && (lastTry || !retriable) && config.deadLetterSink != nil {
-		dispatchTransformers := dispatchExecutionInfoTransformers(destination.URL, dispatchExecutionInfo)
-		_, deadLetterResponse, deadLetterInfo, deadLetterErr := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, config.additionalHeaders, config.retryConfig, config.oidcServiceAccount, append(config.transformers, dispatchTransformers))
-		if deadLetterErr != nil {
-			return deadLetterInfo, fmt.Errorf("unable to complete request to either %s (%v) or %s (%v)", destination.URL, err, config.deadLetterSink.URL, deadLetterErr)
+		logger.Errorw("subscriber delivery failed, forwarding to dead letter sink", zap.Error(err), zap.Int("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
+		if startErr != nil {
+			return dispatchExecutionInfo, fmt.Errorf("unable to start dead letter delivery: %w", startErr)
 		}
-		if deadLetterResponse != nil {
-			messagesToFinish = append(messagesToFinish, deadLetterResponse)
+		if err := jsutils.ConfirmAck(dlsCtx, ackWait/3, msg.InProgress); err != nil {
+			stop()
+			return dispatchExecutionInfo, fmt.Errorf("confirm progress before dead letter delivery: %w", err)
+		}
+		dlsCtx = trace.ContextWithSpan(dlsCtx, trace.SpanFromContext(ctx))
+		deadLetterInfo, deadLetterErr := config.sendToDeadLetterSink(dlsCtx, dispatcher, message, destination.URL, dispatchExecutionInfo, subscriberConfig.RequestTimeout)
+		cause := context.Cause(dlsCtx)
+		stop()
+		if deadLetterErr != nil && cause != nil {
+			return deadLetterInfo, fmt.Errorf("dead letter delivery interrupted: %w", cause)
 		}
 
-		settleErr := err
-		if retriable {
-			settleErr = nil
+		// The sink can accept the event just as shutdown cancels the request.
+		// Stop progress updates before the final acknowledgement and bound
+		// the wait for its reply independently of the HTTP request.
+		settleErr := settleDelivery(ctx, msg, ackWait, !retriable)
+		if settleErr != nil {
+			settleErr = fmt.Errorf("settle message after dead letter delivery: %w", settleErr)
 		}
-		processDispatchResult(ctx, msg, config.retryConfig, retryNumber, dispatchExecutionInfo, false, settleErr)
-		return deadLetterInfo, nil
+		if deadLetterErr != nil {
+			return deadLetterInfo, errors.Join(fmt.Errorf("unable to complete request to either %s (%v) or %s (%w)", destination.URL, err, config.deadLetterSink.URL, deadLetterErr), settleErr)
+		}
+		return deadLetterInfo, settleErr
 	}
 
-	processDispatchResult(ctx, msg, config.retryConfig, retryNumber, dispatchExecutionInfo, retriable, err)
-	if err != nil && (lastTry || !retriable) {
-		// No DeadLetter, just fail
-		reason := "last try failed"
+	if stop != nil {
+		stop()
+	}
+	if err != nil {
+		processDispatchFailure(ctx, msg, config.retryConfig, retryNumber, dispatchExecutionInfo, retriable, err)
+		reason := "going for retry"
 		if !retriable {
 			reason = "response is not retriable"
+		} else if lastTry {
+			reason = "last try failed"
 		}
 		return dispatchExecutionInfo, fmt.Errorf("unable to complete request to %s: %w, %s", destination.URL, err, reason)
-	} else if err != nil {
-		return dispatchExecutionInfo, fmt.Errorf("unable to complete request to %s: %w, going for retry", destination.URL, err)
+	}
+
+	ackErr := settleDelivery(ctx, msg, ackWait, false)
+	if ackErr != nil {
+		logger.Errorw("failed to acknowledge subscriber delivery", zap.Error(ackErr))
+		ackErr = fmt.Errorf("acknowledge successful subscriber delivery: %w", ackErr)
 	}
 
 	responseAdditionalHeaders := utils.PassThroughHeaders(dispatchExecutionInfo.ResponseHeader)
@@ -214,13 +267,13 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 
 	if responseMessage == nil {
 		// No response, dispatch completed
-		return dispatchExecutionInfo, nil
+		return dispatchExecutionInfo, ackErr
 	}
 
 	messagesToFinish = append(messagesToFinish, responseMessage)
 
 	if config.reply == nil {
-		return dispatchExecutionInfo, nil
+		return dispatchExecutionInfo, ackErr
 	}
 
 	// send reply
@@ -238,7 +291,7 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 				messagesToFinish = append(messagesToFinish, deadLetterResponse)
 			}
 
-			return dispatchExecutionInfo, nil
+			return dispatchExecutionInfo, ackErr
 		}
 		// No DeadLetter, just fail
 		return dispatchExecutionInfo, fmt.Errorf("failed to forward reply to %s: %w", config.reply.URL, err)
@@ -247,7 +300,49 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		messagesToFinish = append(messagesToFinish, responseResponseMessage)
 	}
 
-	return dispatchExecutionInfo, nil
+	return dispatchExecutionInfo, ackErr
+}
+
+func (config *senderConfig) sendToDeadLetterSink(ctx context.Context, dispatcher *kncloudevents.Dispatcher, message binding.Message, destination *apis.URL, failure *kncloudevents.DispatchInfo, timeout time.Duration) (*kncloudevents.DispatchInfo, error) {
+	retry := jsutils.DeadLetterRetryConfig(config.retryConfig, timeout)
+	var errorAttributes binding.Transformers
+	if failure.ResponseCode == kncloudevents.NoResponse {
+		// JetStream redelivery cannot recover the original HTTP response.
+		errorAttributes = attributes.KnativeErrorTransformers(*destination.URL(), kncloudevents.NoResponse, base64.StdEncoding.EncodeToString(failure.ResponseBody))
+	} else {
+		errorAttributes = dispatchExecutionInfoTransformers(destination, failure)
+	}
+	transformers := append(config.transformers, errorAttributes)
+	send := func() (*kncloudevents.DispatchInfo, error) {
+		_, response, info, err := executeRequest(dispatcher, ctx, *config.deadLetterSink, message, config.additionalHeaders, &retry, config.oidcServiceAccount, transformers)
+		if response != nil {
+			_ = response.Finish(nil)
+		}
+		return info, err
+	}
+
+	info, err := send()
+	if err == nil || info.ResponseCode != kncloudevents.NoResponse || ctx.Err() != nil {
+		return info, err
+	}
+	// Request setup failed before the first HTTP attempt. Retry setup once
+	// without sending the event back to the subscriber.
+	select {
+	case <-time.After(retry.Backoff(0, nil)):
+		return send()
+	case <-ctx.Done():
+		return info, err
+	}
+}
+
+// An accepted HTTP request still needs acknowledgement if the request context
+// expires while the response is being read.
+func settleDelivery(ctx context.Context, msg *nats.Msg, ackWait time.Duration, terminate bool) error {
+	ack := msg.Ack
+	if terminate {
+		ack = msg.Term
+	}
+	return jsutils.ConfirmAck(context.WithoutCancel(ctx), ackWait, ack)
 }
 
 func numDelivered(msg *nats.Msg) (int, error) {
@@ -258,29 +353,11 @@ func numDelivered(msg *nats.Msg) (int, error) {
 	return int(meta.NumDelivered), nil
 }
 
-func processDispatchResult(ctx context.Context, msg *nats.Msg, retryConfig *kncloudevents.RetryConfig, retryNumber int, dispatchExecutionInfo *kncloudevents.DispatchInfo, retriable bool, err error) {
+func processDispatchFailure(ctx context.Context, msg *nats.Msg, retryConfig *kncloudevents.RetryConfig, retryNumber int, dispatchExecutionInfo *kncloudevents.DispatchInfo, retriable bool, err error) {
 	logger := logging.FromContext(ctx)
-	result := protocol.ResultACK
+	logger.Error("failed to execute message", zap.Error(err), zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
 
-	if err != nil {
-		logger.Error("failed to execute message",
-			zap.Error(err),
-			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
-
-		if retriable {
-			// tell JSM to redeliver the message later
-			result = protocol.NewReceipt(false, "%w", err)
-		} else {
-			result = err
-		}
-	}
-
-	switch {
-	case protocol.IsACK(result):
-		if err := msg.Ack(nats.Context(ctx)); err != nil {
-			logger.Error("failed to Ack message after successful delivery to subscriber", zap.Error(err))
-		}
-	case protocol.IsNACK(result):
+	if retriable {
 		response := &http.Response{
 			StatusCode: dispatchExecutionInfo.ResponseCode,
 			Header:     dispatchExecutionInfo.ResponseHeader,
@@ -288,9 +365,7 @@ func processDispatchResult(ctx context.Context, msg *nats.Msg, retryConfig *kncl
 		if err := msg.NakWithDelay(jsutils.CalculateNakDelayForRetryNumber(retryNumber, retryConfig, response), nats.Context(ctx)); err != nil {
 			logger.Error("failed to Nack message after failed delivery to subscriber", zap.Error(err))
 		}
-	default:
-		if err := msg.Term(nats.Context(ctx)); err != nil {
-			logger.Error("failed to Term message after failed delivery to subscriber", zap.Error(err))
-		}
+	} else if err := msg.Term(nats.Context(ctx)); err != nil {
+		logger.Error("failed to Term message after failed delivery to subscriber", zap.Error(err))
 	}
 }

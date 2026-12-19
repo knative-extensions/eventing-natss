@@ -88,5 +88,11 @@ func buildConsumerConfig(name, deliverSubject string, template *v1alpha1.Consume
 		consumerConfig.MaxDeliver = retry.RetryMax + 1
 	}
 
+	if sub.DeadLetter != nil {
+		// The dispatcher enforces the subscriber budget so JetStream can
+		// redeliver an interrupted final attempt to the dead letter sink.
+		consumerConfig.MaxDeliver = -1
+	}
+
 	return &consumerConfig
 }

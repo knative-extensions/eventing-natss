@@ -60,8 +60,9 @@ type PushConsumer struct {
 	logger *zap.SugaredLogger
 	ctx    context.Context
 
-	mu     sync.Mutex
-	closed bool
+	cancelDeadLetter context.CancelCauseFunc
+	mu               sync.Mutex
+	closed           bool
 }
 
 func (c *PushConsumer) ConsumerType() ConsumerType {
@@ -85,6 +86,10 @@ func (c *PushConsumer) Close() error {
 	}
 
 	c.closed = true
+	if c.cancelDeadLetter != nil {
+		c.cancelDeadLetter(ErrConsumerClosed)
+	}
+
 	// TODO: should we wait for messages to finish and c.jsSub.IsValid() to return false?
 	return c.jsSub.Drain()
 }
