@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/kelseyhightower/envconfig"
+	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
 	"k8s.io/client-go/tools/cache"
 	"knative.dev/eventing-natss/pkg/channel/jetstream/utils"
@@ -75,6 +76,16 @@ func NewController(ctx context.Context, cmw configmap.Watcher) *controller.Impl 
 
 	if err != nil {
 		logger.Fatalw("failed to establish nats connection", zap.Error(err))
+	}
+
+	// A closed connection cannot serve new pulls. When the client has
+	// exhausted reconnects, let Kubernetes restart the dispatcher.
+	if conn.ClosedHandler() == nil {
+		conn.SetClosedHandler(func(nc *nats.Conn) {
+			if ctx.Err() == nil {
+				logger.Fatalw("JetStream connection closed", zap.Error(nc.LastError()))
+			}
+		})
 	}
 
 	js, err := conn.JetStream()

@@ -209,7 +209,9 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 	}
 
 	sub.ackWait = info.Config.AckWait
-	if consumer != nil {
+	pull, isPull := consumer.(*PullConsumer)
+	rebind := isPull && !pull.natsConsumer.IsValid()
+	if consumer != nil && !rebind {
 		consumer.UpdateSubscription(&config, sub)
 		return true, nil
 	}
@@ -221,6 +223,10 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 	}
 	if err != nil {
 		return true, err
+	}
+	if rebind {
+		// Keep the old handle until the replacement has started.
+		_ = pull.Close()
 	}
 	d.consumers[sub.UID] = consumer
 	return true, nil
@@ -287,7 +293,11 @@ func (d *Dispatcher) bindPushConsumer(ctx context.Context, config ChannelConfig,
 }
 
 func (d *Dispatcher) bindPullConsumer(ctx context.Context, config ChannelConfig, sub Subscription, info *nats.ConsumerInfo) (*PullConsumer, error) {
-	binding, err := d.js.PullSubscribe(".>", info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
+	subject := info.Config.FilterSubject
+	if subject == "" {
+		subject = ">"
+	}
+	binding, err := d.js.PullSubscribe(subject, info.Config.Durable, nats.Bind(info.Stream, info.Name), nats.ManualAck())
 	if err != nil {
 		return nil, fmt.Errorf("bind pull consumer %s: %w", info.Name, err)
 	}
@@ -296,10 +306,17 @@ func (d *Dispatcher) bindPullConsumer(ctx context.Context, config ChannelConfig,
 		_ = binding.Unsubscribe()
 		return nil, fmt.Errorf("create pull consumer: %w", err)
 	}
-	if err := pull.Start(); err != nil {
+	// Mark it started before a concurrent Close can see it. The fetch loop
+	// must never hold the dispatcher reconciliation lock.
+	if err := pull.checkStart(); err != nil {
 		_ = binding.Unsubscribe()
 		return nil, err
 	}
+	go func() {
+		if err := pull.run(); err != nil {
+			pull.logger.Errorw("pull subscription closed", zap.Error(err))
+		}
+	}()
 	return pull, nil
 }
 
