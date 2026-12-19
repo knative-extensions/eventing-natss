@@ -18,10 +18,18 @@ package dispatcher
 import (
 	"context"
 	nethttp "net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/types"
+	"knative.dev/eventing/pkg/eventingtls"
+	"knative.dev/eventing/pkg/observability"
+	"knative.dev/pkg/apis"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 
@@ -180,4 +188,36 @@ func createChannelConfig(nc *v1alpha1.NatsJetStreamChannel, subs ...Subscription
 		ConsumerConfigTemplate: nc.Spec.ConsumerConfigTemplate,
 		Subscriptions:          subs,
 	}
+}
+
+func TestPushDeliveryLabelsIdentifyChannel(t *testing.T) {
+	s := dispatchertesting.RunBasicJetstreamServer()
+	defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := dispatchertesting.JsClient(t, s)
+	defer conn.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	target := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.WriteHeader(nethttp.StatusAccepted)
+	}))
+	defer target.Close()
+	labeler := &otelhttp.Labeler{}
+	ctx := otelhttp.ContextWithLabeler(logging.WithLogger(t.Context(), zap.NewNop().Sugar()), labeler)
+	d := &Dispatcher{js: js, dispatcher: kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, nil),
+		consumerNameFunc: utils.ConsumerName, consumerSubjectFunc: utils.ConsumerSubjectName, consumers: make(map[types.UID]Consumer)}
+	config := ChannelConfig{StreamName: "ORDERS", ChannelReference: channel.ChannelReference{Name: "orders", Namespace: "store"}}
+	sub := Subscription{UID: "worker"}
+	sub.Subscriber.URL, err = apis.ParseURL(target.URL)
+	require.NoError(t, err)
+	_, err = d.subscribe(ctx, config, sub, true)
+	require.NoError(t, err)
+	defer d.consumers[sub.UID].Close() //nolint:errcheck
+	_, err = js.Publish("orders", []byte(`{"specversion":"1.0","id":"1","type":"test","source":"/test"}`))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		info, err := js.ConsumerInfo(config.StreamName, utils.ConsumerName(string(sub.UID)))
+		return err == nil && info.AckFloor.Stream == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Contains(t, labeler.Get(), observability.ChannelName.With(config.Name))
+	require.Contains(t, labeler.Get(), observability.ChannelNamespace.With(config.Namespace))
 }
