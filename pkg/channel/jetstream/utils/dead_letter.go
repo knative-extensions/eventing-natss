@@ -29,8 +29,9 @@ import (
 type deliveryContextKey struct{}
 
 type deliveryContext struct {
-	lifecycle context.Context
-	ackWait   time.Duration
+	lifecycle     context.Context
+	ackWait       time.Duration
+	renewalWindow func(context.Context) time.Duration
 }
 
 // WithDeadLetterCancel allows unsubscribing a push consumer to stop sink
@@ -42,7 +43,7 @@ func WithDeadLetterCancel(ctx context.Context) (context.Context, context.CancelC
 
 // WithDeliveryContext preserves the consumer lifetime and AckWait before a
 // subscriber request gets its own deadline. Repeated calls retain that parent.
-func WithDeliveryContext(ctx context.Context, ackWait time.Duration) context.Context {
+func WithDeliveryContext(ctx context.Context, ackWait time.Duration, renewalWindow func(context.Context) time.Duration) context.Context {
 	delivery, ok := ctx.Value(deliveryContextKey{}).(deliveryContext)
 	if !ok {
 		delivery.lifecycle = ctx
@@ -50,6 +51,7 @@ func WithDeliveryContext(ctx context.Context, ackWait time.Duration) context.Con
 		return ctx
 	}
 	delivery.ackWait = ackWait
+	delivery.renewalWindow = renewalWindow
 	return context.WithValue(ctx, deliveryContextKey{}, delivery)
 }
 
@@ -80,7 +82,7 @@ func DeadLetterRetryConfig(config *kncloudevents.RetryConfig, subscriberTimeout 
 func StartDelivery(ctx context.Context, msg *nats.Msg) (context.Context, func(), error) {
 	delivery, ok := ctx.Value(deliveryContextKey{}).(deliveryContext)
 	if !ok {
-		delivery = deliveryContext{ctx, defaultRequestTimeout}
+		delivery = deliveryContext{lifecycle: ctx, ackWait: defaultRequestTimeout}
 	}
 	if err := context.Cause(delivery.lifecycle); err != nil {
 		return nil, nil, err
@@ -90,11 +92,6 @@ func StartDelivery(ctx context.Context, msg *nats.Msg) (context.Context, func(),
 	}
 
 	dlsCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
-	// A concurrent timeout reduction also shortens the window for
-	// unacknowledged deliveries. Renew before the shortest timeout-based
-	// AckWait can expire, even for a request started with a longer timeout.
-	confirmationWindow := max(delivery.ackWait/3, time.Nanosecond)
-	interval := min(confirmationWindow, AckWaitMargin/2)
 	// Do not gate the subscriber request on an extra NATS round trip.
 	// Slow requests renew periodically. The sink confirms progress before
 	// its first attempt, even if the subscriber returned immediately.
@@ -113,6 +110,15 @@ func StartDelivery(ctx context.Context, msg *nats.Msg) (context.Context, func(),
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		window := delivery.ackWait
+		if delivery.renewalWindow != nil {
+			// Keep the lookup off the HTTP path and leave room for progress.
+			lookup, finish := context.WithTimeout(dlsCtx, min(window/3, 100*time.Millisecond))
+			window = min(window, delivery.renewalWindow(lookup))
+			finish()
+		}
+		confirmationWindow := max(window/3, time.Nanosecond)
+		interval := min(confirmationWindow, AckWaitMargin/2)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {

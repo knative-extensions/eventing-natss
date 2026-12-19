@@ -121,7 +121,7 @@ func SendMessage(dispatcher *kncloudevents.Dispatcher, ctx context.Context, mess
 		}
 	}
 
-	ctx = jsutils.WithDeliveryContext(ctx, ackWait)
+	ctx = jsutils.WithDeliveryContext(ctx, ackWait, nil)
 	return send(dispatcher, ctx, message, destination, ackWait, msg, config)
 }
 

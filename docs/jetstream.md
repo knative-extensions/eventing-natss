@@ -202,6 +202,15 @@ configured, the dispatcher reserves up to 200 ms of the acknowledgement
 window for settling the event. For example, an `ackWait` of 150 ms gives
 each HTTP request 75 ms.
 
+If you remove a delivery timeout, the channel falls back to the consumer
+template's `ackWait`. For example, if the window drops from 15.5 seconds to
+150 ms, new requests use the shorter deadline as soon as the dispatcher sees
+the change. For reductions below 500 ms with a dead letter sink, the
+dispatcher advertises the shorter window in consumer metadata. Replicas
+share the value across deliveries on the same consumer for up to one second.
+JetStream keeps the previous window until deliveries that could still be
+using it have settled. New traffic can continue during the change.
+
 With `retry: 3`, a subscriber returning 503 receives four requests.
 If the subscriber returns 400, it receives one. In either case, a sink returning
 503 receives four requests. A non-retriable sink response ends delivery immediately.

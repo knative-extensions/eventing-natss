@@ -219,6 +219,7 @@ func (c *PullConsumer) UpdateSubscription(config *ChannelConfig, sub Subscriptio
 
 	if sub.ackWait == 0 {
 		sub.ackWait = c.sub.ackWait
+		sub.renewalWindow = c.sub.renewalWindow
 	}
 	updatePullSubscriptionConfig(config, &sub)
 	c.sub = sub
@@ -244,7 +245,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) {
 	sub := c.sub
 	c.subMu.RUnlock()
 
-	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait)
+	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait, sub.renewalWindow)
 	ctx, finish := context.WithTimeout(ctx, sub.ackWait)
 	defer finish()
 

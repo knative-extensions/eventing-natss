@@ -23,6 +23,7 @@ import (
 	"fmt"
 	nethttp "net/http"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel"
@@ -66,9 +67,21 @@ type Dispatcher struct {
 	// hostToChannelMap represents a map[string]eventingchannels.ChannelReference
 	hostToChannelMap sync.Map
 
+	enqueueAfter func(types.NamespacedName, time.Duration)
+
 	consumerUpdateLock sync.Mutex
+	pendingAckWaits    map[types.UID]ackWaitChange
 	channelSubscribers map[types.NamespacedName]sets.Set[string]
 	consumers          map[types.UID]Consumer
+}
+
+// ackWaitChange tracks deliveries that could still use the previous window.
+// Later traffic must not keep postponing the change.
+type ackWaitChange struct {
+	consumerCreated time.Time
+	target          time.Duration
+	refreshBy       time.Time
+	lastDelivery    uint64
 }
 
 func NewDispatcher(ctx context.Context, args NatsDispatcherArgs) (*Dispatcher, error) {
@@ -84,6 +97,7 @@ func NewDispatcher(ctx context.Context, args NatsDispatcherArgs) (*Dispatcher, e
 		consumerNameFunc:    args.ConsumerNameFunc,
 		consumerSubjectFunc: args.ConsumerSubjectFunc,
 
+		pendingAckWaits:    make(map[types.UID]ackWaitChange),
 		channelSubscribers: make(map[types.NamespacedName]sets.Set[string]),
 		consumers:          make(map[types.UID]Consumer),
 	}
@@ -156,6 +170,7 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 	}
 
 	for uid := range currentSubs.Difference(nextSubs) {
+		delete(d.pendingAckWaits, types.UID(uid))
 		if consumer := d.consumers[types.UID(uid)]; consumer != nil {
 			delete(d.consumers, types.UID(uid))
 			subErrs.AddError(uid, consumer.Close())
@@ -197,6 +212,7 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 // subscribe reports whether the durable exists, even if local registration fails.
 func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Subscription, isLeader bool) (bool, error) {
 	consumer := d.consumers[sub.UID]
+	readAt := time.Now()
 	info, err := d.ensureConsumer(config, sub, isLeader)
 	if err != nil {
 		if consumer != nil {
@@ -210,6 +226,14 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 	}
 
 	sub.ackWait = info.Config.AckWait
+	// New requests use the shorter deadline and renewal interval immediately,
+	// even if the server still protects older deliveries.
+	if requested := configuredAckWait(config.ConsumerConfigTemplate, sub); sub.DeadLetter != nil && requested > 0 {
+		sub.ackWait = min(sub.ackWait, requested)
+	}
+	if sub.DeadLetter != nil {
+		sub.renewalWindow = d.renewalWindow(info, readAt)
+	}
 	pull, isPull := consumer.(*PullConsumer)
 	rebind := isPull && !pull.natsConsumer.IsValid()
 	if consumer != nil && !rebind {
@@ -235,24 +259,18 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 
 func (d *Dispatcher) ensureConsumer(config ChannelConfig, sub Subscription, isLeader bool) (*nats.ConsumerInfo, error) {
 	name := d.consumerNameFunc(string(sub.UID))
+	readAt := time.Now()
 	info, err := d.js.ConsumerInfo(config.StreamName, name)
-	if !isLeader || (err != nil && !errors.Is(err, nats.ErrConsumerNotFound)) {
+	if isLeader && err == nil {
+		return d.updateConsumer(config, sub, info, readAt)
+	}
+	delete(d.pendingAckWaits, sub.UID)
+	if !isLeader || !errors.Is(err, nats.ErrConsumerNotFound) {
 		return info, err
 	}
 
-	template := config.ConsumerConfigTemplate
-	if err == nil {
-		// An existing durable cannot switch between push and pull.
-		cfg := buildConsumerConfig(name, info.Config.DeliverSubject, template, sub)
-		updated, err := d.js.UpdateConsumer(config.StreamName, cfg)
-		if err != nil {
-			// Keep the durable visible to cleanup even on the first reconciliation.
-			return info, err
-		}
-		return updated, nil
-	}
-
 	// A recreated durable must match any surviving local binding.
+	template := config.ConsumerConfigTemplate
 	push := template == nil || template.ConsumerType != v1alpha1.PullConsumerType
 	if local := d.consumers[sub.UID]; local != nil {
 		push = local.ConsumerType() == PushConsumerType
@@ -262,6 +280,92 @@ func (d *Dispatcher) ensureConsumer(config ChannelConfig, sub Subscription, isLe
 		subject = d.consumerSubjectFunc(config.Namespace, config.Name, string(sub.UID))
 	}
 	return d.js.AddConsumer(config.StreamName, buildConsumerConfig(name, subject, template, sub))
+}
+
+const (
+	pendingAckWaitKey      = "knative.dev/pendingAckWait"
+	ackWaitRefreshInterval = time.Second
+)
+
+func consumerRenewalWindow(cfg nats.ConsumerConfig) time.Duration {
+	if raw := cfg.Metadata[pendingAckWaitKey]; raw != "" {
+		if pending, err := time.ParseDuration(raw); err == nil && pending > 0 {
+			return min(cfg.AckWait, pending)
+		}
+	}
+	return cfg.AckWait
+}
+
+// A replica can receive a message before its informer sees a shorter template.
+// Share one JetStream lookup across concurrent deliveries on this binding.
+func (d *Dispatcher) renewalWindow(info *nats.ConsumerInfo, readAt time.Time) func(context.Context) time.Duration {
+	var mu sync.Mutex
+	refreshBy := readAt.Add(ackWaitRefreshInterval)
+	window := consumerRenewalWindow(info.Config)
+	js, stream, name := d.js, info.Stream, info.Name
+	return func(ctx context.Context) time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now()
+		if now.Before(refreshBy) || ctx.Err() != nil {
+			return window
+		}
+		current, err := js.ConsumerInfo(stream, name, nats.Context(ctx))
+		if err != nil {
+			return window
+		}
+		window = consumerRenewalWindow(current.Config)
+		refreshBy = now.Add(ackWaitRefreshInterval)
+		return window
+	}
+}
+
+func (d *Dispatcher) updateConsumer(config ChannelConfig, sub Subscription, info *nats.ConsumerInfo, readAt time.Time) (*nats.ConsumerInfo, error) {
+	// An existing durable cannot switch between push and pull.
+	cfg := buildConsumerConfig(info.Name, info.Config.DeliverSubject, config.ConsumerConfigTemplate, sub)
+
+	// JetStream shortens AckWait for outstanding deliveries on all replicas.
+	// Below the renewal margin, an older request can miss its next InProgress.
+	target := cfg.AckWait
+	change := d.pendingAckWaits[sub.UID]
+	sameChange := change.target == target && change.consumerCreated.Equal(info.Created)
+	// Cover deliveries that started with a cached window. Freeze this sequence
+	// once every replica has to refresh before starting a new delivery.
+	if sameChange && !change.refreshBy.IsZero() && readAt.After(change.refreshBy) {
+		change.lastDelivery = info.Delivered.Consumer
+		change.refreshBy = time.Time{}
+	}
+	drained := sameChange && change.refreshBy.IsZero() && (info.NumAckPending == 0 || info.AckFloor.Consumer >= change.lastDelivery)
+	shortening := sub.DeadLetter != nil && target > 0 && target < min(info.Config.AckWait, jsutils.AckWaitMargin)
+	deferReduction := shortening && !drained
+	if deferReduction {
+		cfg.AckWait = info.Config.AckWait
+		cfg.Metadata = map[string]string{pendingAckWaitKey: target.String()}
+	}
+
+	updated, err := d.js.UpdateConsumer(config.StreamName, cfg)
+	if err != nil {
+		delete(d.pendingAckWaits, sub.UID)
+		// Keep the durable visible to cleanup even on the first reconciliation.
+		return info, err
+	}
+	if !deferReduction {
+		delete(d.pendingAckWaits, sub.UID)
+		return updated, nil
+	}
+
+	if !sameChange {
+		change = ackWaitChange{
+			consumerCreated: updated.Created,
+			target:          target,
+			refreshBy:       time.Now().Add(ackWaitRefreshInterval),
+		}
+	}
+	d.pendingAckWaits[sub.UID] = change
+	if d.enqueueAfter != nil {
+		d.enqueueAfter(types.NamespacedName{Namespace: config.Namespace, Name: config.Name}, ackWaitRefreshInterval)
+	}
+	return updated, nil
 }
 
 func (d *Dispatcher) bindPushConsumer(ctx context.Context, config ChannelConfig, sub Subscription, info *nats.ConsumerInfo) (*PushConsumer, error) {

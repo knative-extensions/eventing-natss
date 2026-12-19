@@ -17,6 +17,7 @@ limitations under the License.
 package dispatcher
 
 import (
+	"context"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -69,7 +70,8 @@ type Subscription struct {
 	UID types.UID
 	fanout.Subscription
 	PullSubscription *PullSubscription
-	ackWait          time.Duration // JetStream acknowledgement window for this subscription revision.
+	ackWait          time.Duration // Effective window for new requests and progress updates.
+	renewalWindow    func(context.Context) time.Duration
 }
 
 type PullSubscription struct {

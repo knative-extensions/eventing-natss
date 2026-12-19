@@ -35,9 +35,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"knative.dev/eventing-natss/pkg/apis/messaging/v1alpha1"
 	dispatchertesting "knative.dev/eventing-natss/pkg/channel/jetstream/dispatcher/testing"
 	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
+	"knative.dev/eventing/pkg/channel"
 	"knative.dev/eventing/pkg/channel/fanout"
 	"knative.dev/eventing/pkg/eventingtls"
 	"knative.dev/eventing/pkg/kncloudevents"
@@ -203,6 +205,7 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 				replyOnly           bool
 				shortenTimeout      bool
 				duringBackoff       bool
+				fallbackAckWait     time.Duration
 				cancelDLS           bool
 				timeoutFirst        bool
 				invalidSink         bool
@@ -217,6 +220,7 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 				{name: "reply-only destination accepts event", replyOnly: true, subscriberStatus: 202, wantSubscriberCalls: 1},
 				{name: "reply-only destination fails", replyOnly: true, subscriberStatus: 400, deadLetterStatuses: []int{503, 202}, retries: 1, wantSubscriberCalls: 1, wantDeadLetterCalls: 2},
 				{name: "timeout shortened during sink backoff", shortenTimeout: true, duringBackoff: true, subscriberStatus: 400, deadLetterStatuses: []int{503, 202}, retries: 1, wantSubscriberCalls: 1, wantDeadLetterCalls: 2},
+				{name: "timeout removed during sink backoff", shortenTimeout: true, duringBackoff: true, fallbackAckWait: 150 * time.Millisecond, subscriberStatus: 400, deadLetterStatuses: []int{503, 202}, retries: 1, wantSubscriberCalls: 1, wantDeadLetterCalls: 2},
 				{name: "sink backoff exceeds updated AckWait", shortenTimeout: true, subscriberStatus: 400, deadLetterStatuses: []int{503, 202}, retries: 1, wantSubscriberCalls: 1, wantDeadLetterCalls: 2},
 				{name: "missing subscriber URL", subscriberStatus: -1, deadLetterStatuses: []int{202}, wantDeadLetterCalls: 1},
 				{name: "sink setup failure after non-retriable response", subscriberStatus: 400, invalidSink: true, retries: 2, wantSubscriberCalls: 1},
@@ -291,6 +295,9 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 						cfg.RetryMax = tc.retries
 						cfg.CheckRetry = kncloudevents.SelectiveRetry
 						cfg.RequestTimeout = 500 * time.Millisecond
+						if tc.fallbackAckWait > 0 {
+							cfg.RequestTimeout = 0
+						}
 						if tc.timeoutFirst {
 							cfg.RequestTimeout = 300 * time.Millisecond
 						}
@@ -331,6 +338,7 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 						subscription.RetryConfig = &initial
 					}
 					template := &v1alpha1.ConsumerConfigTemplate{ConsumerType: consumerType, FetchMaxWait: metav1.Duration{Duration: 20 * time.Millisecond}}
+					template.AckWait.Duration = tc.fallbackAckWait
 					if consumerType == v1alpha1.PullConsumerType {
 						template.FilterSubject = subject
 					}
@@ -385,6 +393,12 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 							return err == nil && info.NumAckPending == 0 && info.NumPending == 0
 						}, 5*time.Second, 10*time.Millisecond, "message not settled")
 					}
+					if tc.fallbackAckWait > 0 {
+						require.NoError(t, d.ReconcileConsumers(ctx, channelConfig, true))
+						info, err := js.ConsumerInfo(stream, consumerName)
+						require.NoError(t, err)
+						require.Equal(t, tc.fallbackAckWait, info.Config.AckWait)
+					}
 					if got := subscriberCalls.Load(); got != tc.wantSubscriberCalls {
 						t.Errorf("subscriber calls=%d, want %d", got, tc.wantSubscriberCalls)
 					}
@@ -395,6 +409,93 @@ func TestChannelDeadLetterRetries(t *testing.T) {
 			}
 		})
 	}
+}
+
+type deliveryDuringUpdate struct {
+	nats.JetStreamContext
+	deliver func()
+}
+
+func (js deliveryDuringUpdate) UpdateConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error) {
+	js.deliver()
+	return js.JetStreamContext.UpdateConsumer(stream, cfg, opts...)
+}
+
+func TestShorterAckWaitUnderContinuousDelivery(t *testing.T) {
+	s := dispatchertesting.RunBasicJetstreamServer()
+	defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := dispatchertesting.JsClient(t, s)
+	defer conn.Close()
+	const stream, subject, consumer = "ORDERS", "orders", "worker"
+	_, err := js.AddStream(&nats.StreamConfig{Name: stream, Subjects: []string{subject}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+
+	// Another replica owns the first delivery. The leader must protect it
+	// even though there is no local handler for that message.
+	d := newDeliveryTestDispatcher(js, consumer)
+	var requeues []types.NamespacedName
+	d.enqueueAfter = func(key types.NamespacedName, delay time.Duration) {
+		require.Positive(t, delay)
+		requeues = append(requeues, key)
+	}
+	cfg := ChannelConfig{
+		ChannelReference:       channel.ChannelReference{Name: "orders", Namespace: "default"},
+		StreamName:             stream,
+		ConsumerConfigTemplate: &v1alpha1.ConsumerConfigTemplate{ConsumerType: v1alpha1.PullConsumerType},
+	}
+	sub := Subscription{UID: consumer}
+	sub.DeadLetter = &duckv1.Addressable{URL: apis.HTTP("sink.example")}
+	initial, err := d.ensureConsumer(cfg, sub, true)
+	require.NoError(t, err)
+	renewalWindow := d.renewalWindow(initial, time.Now())
+	require.Equal(t, initial.Config.AckWait, renewalWindow(t.Context()))
+	remote, err := js.PullSubscribe(subject, consumer, nats.Bind(stream, consumer))
+	require.NoError(t, err)
+	fetch := func() *nats.Msg {
+		t.Helper()
+		_, err := js.Publish(subject, []byte("event"))
+		require.NoError(t, err)
+		msgs, err := remote.Fetch(1, nats.MaxWait(time.Second))
+		require.NoError(t, err)
+		return msgs[0]
+	}
+
+	// ConsumerInfo sees no pending messages. One arrives before the update.
+	var first *nats.Msg
+	d.js = deliveryDuringUpdate{js, func() { first = fetch() }}
+	cfg.ConsumerConfigTemplate.AckWait.Duration = 150 * time.Millisecond
+	pending, err := d.ensureConsumer(cfg, sub, true)
+	require.NoError(t, err)
+	require.Equal(t, initial.Config.AckWait, pending.Config.AckWait)
+	require.Equal(t, []types.NamespacedName{{Namespace: cfg.Namespace, Name: cfg.Name}}, requeues)
+
+	// The first delivery can still use a cached window. After caches expire,
+	// the leader records the last delivery that might need protection.
+	d.js = js
+	time.Sleep(ackWaitRefreshInterval)
+	pending, err = d.ensureConsumer(cfg, sub, true)
+	require.NoError(t, err)
+	require.Equal(t, initial.Config.AckWait, pending.Config.AckWait)
+	require.Len(t, requeues, 2)
+
+	// This replica never received the template update. A new request must
+	// learn the shorter window while the first delivery is still pending.
+	second := fetch()
+	require.Equal(t, cfg.ConsumerConfigTemplate.AckWait.Duration, renewalWindow(t.Context()))
+	ctx := jsutils.WithDeliveryContext(t.Context(), initial.Config.AckWait, renewalWindow)
+	_, stop, err := jsutils.StartDelivery(ctx, second)
+	require.NoError(t, err)
+	defer stop()
+	require.NoError(t, first.AckSync())
+	updated, err := d.ensureConsumer(cfg, sub, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, updated.NumAckPending)
+	require.Equal(t, cfg.ConsumerConfigTemplate.AckWait.Duration, updated.Config.AckWait)
+	require.Len(t, requeues, 2)
+	require.NotContains(t, updated.Config.Metadata, pendingAckWaitKey)
+	_, err = remote.Fetch(1, nats.MaxWait(3*updated.Config.AckWait))
+	require.ErrorIs(t, err, nats.ErrTimeout)
+	require.NoError(t, second.AckSync())
 }
 
 // Interrupt the first sink request after the final subscriber attempt. Verify

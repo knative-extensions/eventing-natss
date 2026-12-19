@@ -230,6 +230,7 @@ func newTestDispatcher(js nats.JetStreamContext) *Dispatcher {
 		consumerNameFunc:    utils.ConsumerName,
 		consumerSubjectFunc: utils.ConsumerSubjectName,
 		consumers:           make(map[types.UID]Consumer),
+		pendingAckWaits:     make(map[types.UID]ackWaitChange),
 		channelSubscribers:  make(map[types.NamespacedName]sets.Set[string]),
 	}
 }

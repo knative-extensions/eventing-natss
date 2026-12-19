@@ -31,6 +31,7 @@ import (
 	"github.com/cloudevents/sdk-go/v2/binding"
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
 	"knative.dev/eventing/pkg/observability"
 	eventingtracing "knative.dev/eventing/pkg/tracing"
@@ -74,6 +75,7 @@ func (c *PushConsumer) UpdateSubscription(_ *ChannelConfig, sub Subscription) {
 	defer c.mu.Unlock()
 	if sub.ackWait == 0 {
 		sub.ackWait = c.sub.ackWait
+		sub.renewalWindow = c.sub.renewalWindow
 	}
 	c.sub = sub
 }
@@ -155,6 +157,7 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 
 	te := TypeExtractorTransformer("")
 
+	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait, sub.renewalWindow)
 	dispatchExecutionInfo, err := SendMessage(
 		c.dispatcher,
 		ctx,

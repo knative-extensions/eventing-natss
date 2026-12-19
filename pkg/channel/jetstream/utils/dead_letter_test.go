@@ -61,11 +61,11 @@ func TestDeadLetterContextKeepsMessagePendingPastSubscriberDeadline(t *testing.T
 	msg, sub, _ := pendingMessage(t)
 	lifecycle, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx := jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond)
+	ctx := jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond, nil)
 	guard, cancelGuard := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancelGuard()
 	// A second call must retain the consumer lifetime, not the short guard.
-	guard = jsutils.WithDeliveryContext(guard, time.Second)
+	guard = jsutils.WithDeliveryContext(guard, time.Second, nil)
 	dlsCtx, stop, err := jsutils.StartDelivery(guard, msg)
 	if err != nil {
 		t.Fatal(err)
@@ -92,10 +92,39 @@ func TestDeadLetterContextKeepsMessagePendingPastSubscriberDeadline(t *testing.T
 	}
 }
 
+func TestDeadLetterRenewalBeforeReplicaSeesTimeoutRemoval(t *testing.T) {
+	msg, sub, conn := pendingMessage(t)
+	js, err := conn.JetStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := sub.ConsumerInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fallback = 150 * time.Millisecond
+	ctx := jsutils.WithDeliveryContext(t.Context(), 15*time.Second, func(context.Context) time.Duration { return fallback })
+	_, stop, err := jsutils.StartDelivery(ctx, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	// The leader has restored the template while this replica still has
+	// the previous delivery timeout.
+	info.Config.AckWait = fallback
+	if _, err := js.UpdateConsumer(info.Stream, &info.Config); err != nil {
+		t.Fatal(err)
+	}
+	if msgs, err := sub.Fetch(1, nats.MaxWait(3*fallback)); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("redelivered during sink retry after timeout removal: %d messages, %v", len(msgs), err)
+	}
+}
+
 func TestDeadLetterContextStopsOnConsumerCancellation(t *testing.T) {
 	msg, _, _ := pendingMessage(t)
 	lifecycle, cancel := context.WithCancel(context.Background())
-	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond), msg)
+	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond, nil), msg)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -111,7 +140,7 @@ func TestDeadLetterContextStopsOnConsumerCancellation(t *testing.T) {
 
 func TestDeadLetterContextStopsOnHeartbeatFailure(t *testing.T) {
 	msg, _, conn := pendingMessage(t)
-	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(context.Background(), 300*time.Millisecond), msg)
+	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(context.Background(), 300*time.Millisecond, nil), msg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +159,7 @@ func TestDeadLetterContextStopsOnHeartbeatFailure(t *testing.T) {
 func TestDeadLetterContextAllowsGracefulCompletion(t *testing.T) {
 	msg, sub, _ := pendingMessage(t)
 	lifecycle, cancel := context.WithCancel(context.Background())
-	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond), msg)
+	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, 300*time.Millisecond, nil), msg)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
@@ -155,7 +184,7 @@ func TestDeadLetterContextStopsOnExplicitClose(t *testing.T) {
 	msg, _, _ := pendingMessage(t)
 	lifecycle, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
-	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, time.Minute), msg)
+	dlsCtx, stop, err := jsutils.StartDelivery(jsutils.WithDeliveryContext(lifecycle, time.Minute, nil), msg)
 	if err != nil {
 		t.Fatal(err)
 	}

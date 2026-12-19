@@ -117,6 +117,7 @@ func NewController(ctx context.Context, cmw configmap.Watcher) *controller.Impl 
 	}
 
 	impl := natsjetstreamchannel.NewImpl(ctx, r)
+	dispatcher.enqueueAfter = impl.EnqueueKeyAfter
 
 	jsmInformer := jsminformer.Get(ctx)
 

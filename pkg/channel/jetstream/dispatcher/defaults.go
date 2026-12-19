@@ -17,6 +17,8 @@ limitations under the License.
 package dispatcher
 
 import (
+	"time"
+
 	"github.com/nats-io/nats.go"
 	"knative.dev/eventing-natss/pkg/apis/messaging/v1alpha1"
 	"knative.dev/eventing-natss/pkg/channel/jetstream/utils"
@@ -58,6 +60,7 @@ func buildConsumerConfig(name, deliverSubject string, template *v1alpha1.Consume
 	consumerConfig := nats.ConsumerConfig{
 		Durable:   name,
 		AckPolicy: nats.AckExplicitPolicy,
+		AckWait:   configuredAckWait(template, sub),
 	}
 	if deliverSubject == "" {
 		consumerConfig.Name = name
@@ -67,7 +70,6 @@ func buildConsumerConfig(name, deliverSubject string, template *v1alpha1.Consume
 	}
 
 	if template != nil {
-		consumerConfig.AckWait = template.AckWait.Duration
 		consumerConfig.DeliverPolicy = utils.ConvertDeliverPolicy(template.DeliverPolicy, nats.DeliverAllPolicy)
 		consumerConfig.OptStartSeq = template.OptStartSeq
 		consumerConfig.FilterSubject = template.FilterSubject
@@ -82,9 +84,6 @@ func buildConsumerConfig(name, deliverSubject string, template *v1alpha1.Consume
 	}
 
 	if retry := sub.RetryConfig; retry != nil {
-		if retry.RequestTimeout > 0 {
-			consumerConfig.AckWait = retry.RequestTimeout + utils.AckWaitMargin
-		}
 		consumerConfig.MaxDeliver = retry.RetryMax + 1
 	}
 
@@ -95,4 +94,14 @@ func buildConsumerConfig(name, deliverSubject string, template *v1alpha1.Consume
 	}
 
 	return &consumerConfig
+}
+
+func configuredAckWait(template *v1alpha1.ConsumerConfigTemplate, sub Subscription) time.Duration {
+	if retry := sub.RetryConfig; retry != nil && retry.RequestTimeout > 0 {
+		return retry.RequestTimeout + utils.AckWaitMargin
+	}
+	if template != nil {
+		return template.AckWait.Duration
+	}
+	return 0
 }
