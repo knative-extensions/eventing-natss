@@ -125,6 +125,9 @@ func TestScopedReconcileSubscriptions(t *testing.T) {
 		if err := r.Reconcile(ctx, "namespace-a/trigger-a"); err != nil {
 			t.Fatal(err)
 		}
+		if !cm.HasSubscription(string(owned.UID)) {
+			t.Fatal("expected a subscription before replacing the Trigger")
+		}
 		replacement := owned.DeepCopy()
 		replacement.UID = types.UID("replacement-uid")
 		// A new UID shares the existing stream but has its own durable consumer.
@@ -141,6 +144,27 @@ func TestScopedReconcileSubscriptions(t *testing.T) {
 		}
 		if cm.HasSubscription("owned-uid") || !cm.HasSubscription("replacement-uid") {
 			t.Fatal("recreated Trigger retained the previous UID subscription")
+		}
+
+		// Switch back while the Broker is unavailable. The filter must retire
+		// the previous UID before it can subscribe to the new one.
+		triggers.addTrigger(owned)
+		brokers.addBroker(newTestBroker("namespace-a", "broker-a", constants.BrokerClassName))
+		if err := r.Reconcile(ctx, "namespace-a/trigger-a"); err != nil {
+			t.Fatal(err)
+		}
+		if got := cm.GetSubscriptionCount(); got != 0 {
+			t.Fatalf("subscriptions while Broker is not ready = %d, want 0", got)
+		}
+		if got := r.triggerUIDs["namespace-a/trigger-a"]; got != string(owned.UID) {
+			t.Fatalf("tracked UID = %q, want %q", got, owned.UID)
+		}
+		brokers.addBroker(newReadyTestBroker("namespace-a", "broker-a", constants.BrokerClassName))
+		if err := r.Reconcile(ctx, "namespace-a/trigger-a"); err != nil {
+			t.Fatal(err)
+		}
+		if cm.GetSubscriptionCount() != 1 || !cm.HasSubscription(string(owned.UID)) {
+			t.Fatal("expected only the current Trigger subscription after Broker recovery")
 		}
 		// Remove the old key and reconcile its deletion before restoring the fixture.
 		delete(triggers.triggers["namespace-a"], "trigger-a")
