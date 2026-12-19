@@ -252,7 +252,8 @@ The example keeps the retry settings shipped with the Broker. Generated
 filters now use the same five attempts per server as the controllers and
 ingress. Previously they used the NATS client's default of 60. Each retry
 round waits two seconds plus up to 100 ms of jitter (one second for TLS).
-If the filter runs out of retries, its liveness probe fails. With the generated probe
+Ingress returns HTTP 503 on `/readyz` while disconnected. If the filter
+runs out of retries, its liveness probe fails. With the generated probe
 settings, three failures ten seconds apart trigger a restart. Delivery on
 that replica can pause for another 20 to 30 seconds before restart begins.
 

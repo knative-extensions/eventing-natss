@@ -42,6 +42,32 @@ import (
 	"knative.dev/eventing-natss/pkg/broker/constants"
 )
 
+func TestIngressAvailabilityResyncsBrokersOnOutageAndRecovery(t *testing.T) {
+	const ingressNS, ingressName = "knative-eventing", "nats-broker-ingress"
+	var resyncs int
+	handler := ingressAvailabilityHandler(ingressNS, ingressName, func() { resyncs++ })
+	ready := deploymentWithReady(ingressNS, ingressName, 1)
+	unready := deploymentWithReady(ingressNS, ingressName, 0)
+	handler.OnAdd(deploymentWithReady("other", ingressName, 1), false)
+	handler.OnAdd(deploymentWithReady(ingressNS, "filter", 1), false)
+	handler.OnUpdate(ready, deploymentWithReady(ingressNS, ingressName, 2))
+	if resyncs != 0 {
+		t.Fatal("unrelated updates resynced all Brokers")
+	}
+	handler.OnUpdate(ready, unready)
+	if resyncs != 1 {
+		t.Fatal("Brokers missed ingress outage")
+	}
+	handler.OnUpdate(unready, ready)
+	if resyncs != 2 {
+		t.Fatal("Brokers missed ingress recovery")
+	}
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Obj: ready})
+	if resyncs != 3 {
+		t.Fatal("Brokers missed ingress deletion")
+	}
+}
+
 func TestBrokerConfigInformerSyncsInvalidSpec(t *testing.T) {
 	for _, namespace := range []string{"", testNamespace} {
 		t.Run("scope="+namespace, func(t *testing.T) {

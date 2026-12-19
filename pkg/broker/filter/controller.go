@@ -24,6 +24,7 @@ import (
 	"github.com/kelseyhightower/envconfig"
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
+	"k8s.io/client-go/tools/cache"
 
 	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
@@ -31,6 +32,7 @@ import (
 	"knative.dev/pkg/logging"
 	"knative.dev/pkg/system"
 
+	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
 	brokerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/broker"
 	triggerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/trigger"
 
@@ -105,8 +107,26 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 	// so the previous subscription is removed.
 	triggerInformer.Informer().AddEventHandler(controller.HandleAll(impl.Enqueue))
 
+	// A Trigger skipped while its Broker was unready may never change again.
+	brokerInformer.Informer().AddEventHandler(scope.brokerReadyHandler(func() {
+		impl.FilteredGlobalResync(func(obj any) bool {
+			trigger, ok := obj.(*eventingv1.Trigger)
+			return ok && scope.owns(trigger)
+		}, triggerInformer.Informer())
+	}))
+
 	logger.Info("Filter controller initialized")
 	return impl
+}
+
+func (s BrokerScope) brokerReadyHandler(resync func()) cache.ResourceEventHandler {
+	return cache.FilteringResourceEventHandler{
+		FilterFunc: func(obj any) bool {
+			b, ok := obj.(*eventingv1.Broker)
+			return ok && b.Namespace == s.Namespace && b.Name == s.Name && b.IsReady()
+		},
+		Handler: cache.ResourceEventHandlerFuncs{AddFunc: func(any) { resync() }},
+	}
 }
 
 func connectFilterNATS(ctx context.Context, env *envConfig) (*nats.Conn, error) {

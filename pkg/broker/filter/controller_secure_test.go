@@ -215,6 +215,24 @@ func TestFilterNATSFailsLivenessAfterFetchAndExhaustingReconnects(t *testing.T) 
 	}
 }
 
+func TestFilterResyncsSkippedTriggersWhenItsBrokerBecomesReady(t *testing.T) {
+	var resyncs int
+	scope := BrokerScope{Namespace: testNamespace, Name: testBrokerName}
+	handler := scope.brokerReadyHandler(func() { resyncs++ })
+	unready := newTestBroker(testNamespace, testBrokerName, constants.BrokerClassName)
+	ready := newReadyTestBroker(testNamespace, testBrokerName, constants.BrokerClassName)
+	handler.OnAdd(newReadyTestBroker(testNamespace, "other", constants.BrokerClassName), false)
+	handler.OnUpdate(ready, unready)
+	if resyncs != 0 {
+		t.Fatal("resynced Triggers before the assigned Broker recovered")
+	}
+	handler.OnUpdate(unready, ready)
+	handler.OnUpdate(ready, ready.DeepCopy())
+	if resyncs != 1 {
+		t.Errorf("got %d resyncs, want one on recovery", resyncs)
+	}
+}
+
 func TestFilterRequeuesTriggerDuringInitialNATSRetry(t *testing.T) {
 	t.Setenv("SYSTEM_NAMESPACE", "knative-eventing")
 	ctx, _ := fakekubeclient.With(context.Background())

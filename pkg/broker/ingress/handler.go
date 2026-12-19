@@ -38,6 +38,7 @@ import (
 type Handler struct {
 	logger *zap.SugaredLogger
 	js     nats.JetStreamContext
+	conn   *nats.Conn
 
 	// Broker mappings protected by mutex
 	mu      sync.RWMutex
@@ -48,6 +49,8 @@ type Handler struct {
 type HandlerConfig struct {
 	Logger    *zap.SugaredLogger
 	JetStream nats.JetStreamContext
+	// NATSConn supplies the live connection state for the readiness probe.
+	NATSConn *nats.Conn
 }
 
 // NewHandler creates a new shared ingress handler
@@ -55,6 +58,7 @@ func NewHandler(config HandlerConfig) *Handler {
 	return &Handler{
 		logger:  config.Logger,
 		js:      config.JetStream,
+		conn:    config.NATSConn,
 		brokers: make(map[string]contract.BrokerContract),
 	}
 }
@@ -196,6 +200,10 @@ func (h *Handler) publishToJetStream(ctx context.Context, event *ce.Event, broke
 // ReadinessChecker returns an http.HandlerFunc for readiness checks
 func (h *Handler) ReadinessChecker() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if h.conn != nil && h.conn.Status() != nats.CONNECTED {
+			http.Error(w, "NATS is not connected", http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 }
