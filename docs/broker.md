@@ -190,8 +190,9 @@ delays calculated by the Broker filter are `1s`, `2s`, `4s`, `4s`, `4s`, and
 
 For a 429 or 503 response, the Broker uses the larger of the normal backoff and
 the capped `Retry-After` value. These fields limit the delay requested from
-JetStream; scheduling and processing load can cause the next delivery to occur
-later.
+JetStream. Scheduling and processing load can delay delivery.
+[Changing the delivery timeout during backoff](#changing-a-timeout-during-retry-backoff)
+can also shorten or extend the delay, including one based on `Retry-After`.
 
 Cluster operators must enable both experimental fields in the Knative Eventing
 `config-features` ConfigMap before Trigger or Broker owners use this example:
@@ -495,6 +496,22 @@ After all retries are exhausted, if a dead letter sink is configured, the event 
 1. Increase `CONSUMER_FETCH_BATCH_SIZE` (or the trigger annotation) to fetch more messages per round-trip
 2. Increase `CONSUMER_MAX_CONCURRENCY` (or the trigger annotation) to allow more concurrent dispatches
 3. Check NATS server health and connection
+
+### Changing a timeout during retry backoff
+
+Changing the effective delivery timeout changes the Trigger consumer's `AckWait` by the same amount. This can happen when you change the Trigger's timeout or a Broker timeout it inherits. Setting any field in a Trigger's `spec.delivery` replaces the entire Broker delivery policy. If the replacement omits `timeout`, the timeout defaults to 30 seconds.
+
+For a message still in backoff with retries remaining, count from when the filter rejected the message. Add the change in timeout to the original retry delay. If the resulting time has passed, the retry becomes eligible when the change takes effect. Increasing the timeout does not postpone a retry that is already eligible.
+
+For example, with a 3-second retry delay, the following times were measured on NATS Server 2.10.26 and 2.11.6.
+
+| Delivery timeout | Consumer `AckWait` | Time from rejection until eligible |
+| --- | --- | --- |
+| 30 s → 28 s | 40 s → 38 s | 1 s |
+| 30 s unchanged | 40 s unchanged | 3 s |
+| 30 s → 32 s | 40 s → 42 s | 5 s |
+
+These times assume the change takes effect within the first second. The subscriber receives the retry when a filter has a free slot and pulls the message. Shortening the timeout can also cause redelivery while a request started with the old timeout is still running.
 
 ### Duplicate message delivery
 
