@@ -118,6 +118,77 @@ func TestPushTimeoutReleasesOnlyDeliverySlot(t *testing.T) {
 	require.Equal(t, "first", <-deadLetters)
 }
 
+func TestSubscriberRetryLimitAfterRejectedDeadLetterRemoval(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		retry     *kncloudevents.RetryConfig
+		wantCalls int32
+	}{
+		{name: "retry=0", retry: &kncloudevents.RetryConfig{RetryMax: 0}, wantCalls: 1},
+		{name: "retry=2", retry: &kncloudevents.RetryConfig{RetryMax: 2}, wantCalls: 3},
+		{name: "unset retry allows redelivery until success", wantCalls: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := dispatchertesting.RunBasicJetstreamServer()
+			defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, server)
+			conn, js := dispatchertesting.JsClient(t, server)
+			defer conn.Close()
+			_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+			require.NoError(t, err)
+
+			var calls atomic.Int32
+			subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/sink" {
+					t.Error("event sent to removed dead letter sink")
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				// Only the subscription without a retry limit should reach success.
+				if calls.Add(1) > 3 {
+					w.WriteHeader(http.StatusAccepted)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			defer subscriber.Close()
+
+			sub := Subscription{UID: "worker"}
+			sub.RetryConfig = tc.retry
+			sub.Subscriber.URL, err = apis.ParseURL(subscriber.URL)
+			require.NoError(t, err)
+			sinkURL, err := apis.ParseURL(subscriber.URL + "/sink")
+			require.NoError(t, err)
+			sub.DeadLetter = &duckv1.Addressable{URL: sinkURL}
+			cfg := ChannelConfig{
+				StreamName:             "ORDERS",
+				Subscriptions:          []Subscription{sub},
+				ConsumerConfigTemplate: &v1alpha1.ConsumerConfigTemplate{ConsumerType: v1alpha1.PushConsumerType},
+			}
+			d := newDeliveryTestDispatcher(js, "worker")
+			ctx := logging.WithLogger(t.Context(), zap.NewNop().Sugar())
+			require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
+			defer d.consumers[sub.UID].Close() //nolint:errcheck
+
+			// The immutable delivery policy makes JetStream reject the update,
+			// leaving the original durable with unlimited deliveries.
+			cfg.Subscriptions[0].DeadLetter = nil
+			cfg.ConsumerConfigTemplate.DeliverPolicy = v1alpha1.NewDeliverPolicy
+			require.Error(t, d.ReconcileConsumers(ctx, cfg, true))
+			info, err := js.ConsumerInfo("ORDERS", "worker")
+			require.NoError(t, err)
+			require.Equal(t, -1, info.Config.MaxDeliver)
+
+			_, err = js.Publish("orders", []byte(`{"specversion":"1.0","type":"order","source":"/orders","id":"1"}`))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				info, err := js.ConsumerInfo("ORDERS", "worker")
+				return err == nil && info.AckFloor.Stream == 1 && info.NumAckPending == 0
+			}, 3*time.Second, 10*time.Millisecond)
+			require.Equal(t, tc.wantCalls, calls.Load())
+		})
+	}
+}
+
 // TestChannelDeadLetterRetries uses the same failure scenarios as the Broker
 // tests, through both real consumer implementations rather than send alone.
 func TestChannelDeadLetterRetries(t *testing.T) {

@@ -240,11 +240,14 @@ func send(dispatcher *kncloudevents.Dispatcher, ctx context.Context, message bin
 		stop()
 	}
 	if err != nil {
-		processDispatchFailure(ctx, msg, config.retryConfig, retryNumber, dispatchExecutionInfo, retriable, err)
+		// A rejected consumer update can leave MaxDeliver unlimited after
+		// the dead letter sink is removed. Honor the local retry limit.
+		retrySubscriber := retriable && (config.retryConfig == nil || !lastTry)
+		processDispatchFailure(ctx, msg, config.retryConfig, retryNumber, dispatchExecutionInfo, retrySubscriber, err)
 		reason := "going for retry"
 		if !retriable {
 			reason = "response is not retriable"
-		} else if lastTry {
+		} else if !retrySubscriber {
 			reason = "last try failed"
 		}
 		return dispatchExecutionInfo, fmt.Errorf("unable to complete request to %s: %w, %s", destination.URL, err, reason)
@@ -353,11 +356,11 @@ func numDelivered(msg *nats.Msg) (int, error) {
 	return int(meta.NumDelivered), nil
 }
 
-func processDispatchFailure(ctx context.Context, msg *nats.Msg, retryConfig *kncloudevents.RetryConfig, retryNumber int, dispatchExecutionInfo *kncloudevents.DispatchInfo, retriable bool, err error) {
+func processDispatchFailure(ctx context.Context, msg *nats.Msg, retryConfig *kncloudevents.RetryConfig, retryNumber int, dispatchExecutionInfo *kncloudevents.DispatchInfo, retrySubscriber bool, err error) {
 	logger := logging.FromContext(ctx)
 	logger.Error("failed to execute message", zap.Error(err), zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
 
-	if retriable {
+	if retrySubscriber {
 		response := &http.Response{
 			StatusCode: dispatchExecutionInfo.ResponseCode,
 			Header:     dispatchExecutionInfo.ResponseHeader,
