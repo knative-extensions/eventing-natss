@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
@@ -68,6 +69,7 @@ const (
 	ReasonFilterDeploymentCreated        = "FilterDeploymentCreated"
 	ReasonFilterDeploymentUpdated        = "FilterDeploymentUpdated"
 	ReasonFilterDeploymentFailed         = "FilterDeploymentFailed"
+	ReasonFilterEnvIgnored               = "FilterEnvIgnored"
 	ReasonFilterServiceCreated           = "FilterServiceCreated"
 	ReasonFilterServiceFailed            = "FilterServiceFailed"
 	ReasonStreamCreated                  = "JetStreamStreamCreated"
@@ -108,7 +110,8 @@ type Reconciler struct {
 	tracker tracker.Interface
 
 	// NATS URL for data plane components
-	natsURL string
+	natsURL        string
+	natsConfigJSON string
 
 	// Image configuration
 	filterImage          string
@@ -365,6 +368,8 @@ const filterMetadataAnnotation = "natsjetstream.eventing.knative.dev/filter-depl
 type filterDeploymentMetadata struct {
 	Labels      []string `json:"labels,omitempty"`
 	Annotations []string `json:"annotations,omitempty"`
+	// Remember only the names so a conflicting template produces one warning.
+	IgnoredEnv []string `json:"ignoredEnv,omitempty"`
 
 	// SpecHash detects fields removed from the configuration, which comparing
 	// Specs cannot see.
@@ -374,7 +379,7 @@ type filterDeploymentMetadata struct {
 // trackFilterMetadata records d's label and annotation keys and Spec hash in
 // filterMetadataAnnotation. Call it on d as built, before anything else adds
 // metadata.
-func trackFilterMetadata(d *appsv1.Deployment) error {
+func trackFilterMetadata(d *appsv1.Deployment, ignoredEnv []string) error {
 	spec, err := json.Marshal(d.Spec)
 	if err != nil {
 		return fmt.Errorf("failed to encode filter deployment spec: %w", err)
@@ -382,6 +387,7 @@ func trackFilterMetadata(d *appsv1.Deployment) error {
 	data, err := json.Marshal(filterDeploymentMetadata{
 		Labels:      slices.Sorted(maps.Keys(d.Labels)),
 		Annotations: slices.Sorted(maps.Keys(d.Annotations)),
+		IgnoredEnv:  ignoredEnv,
 		SpecHash:    fmt.Sprintf("%x", sha256.Sum256(spec)),
 	})
 	if err != nil {
@@ -405,21 +411,17 @@ func trackedFilterMetadata(d *appsv1.Deployment) (filterDeploymentMetadata, erro
 }
 
 // desiredFilterDeployment builds the filter Deployment the broker should have.
-func (r *Reconciler) desiredFilterDeployment(b *eventingv1.Broker, streamName string, brokerCfg *eventingv1alpha1.NatsJetStreamBrokerConfigSpec) (*appsv1.Deployment, error) {
-	var filterTemplate *eventingv1alpha1.DeploymentTemplate
-	if brokerCfg != nil {
-		filterTemplate = brokerCfg.Filter
-	}
-
+func (r *Reconciler) desiredFilterDeployment(b *eventingv1.Broker, streamName string, filterTemplate *eventingv1alpha1.DeploymentTemplate, ignoredEnv []string) (*appsv1.Deployment, error) {
 	d := resources.MakeFilterDeployment(&resources.FilterArgs{
 		Broker:             b,
 		Image:              r.filterImage,
 		ServiceAccountName: r.filterServiceAccount,
 		StreamName:         streamName,
 		NatsURL:            r.natsURL,
+		NatsConfigJSON:     r.natsConfigJSON,
 		Template:           filterTemplate,
 	})
-	if err := trackFilterMetadata(d); err != nil {
+	if err := trackFilterMetadata(d, ignoredEnv); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -428,19 +430,53 @@ func (r *Reconciler) desiredFilterDeployment(b *eventingv1.Broker, streamName st
 // reconcileFilterDeployment ensures the filter deployment exists and matches
 // the broker configuration.
 func (r *Reconciler) reconcileFilterDeployment(ctx context.Context, b *eventingv1.Broker, streamName string, brokerCfg *eventingv1alpha1.NatsJetStreamBrokerConfigSpec) pkgreconciler.Event {
-	expected, err := r.desiredFilterDeployment(b, streamName, brokerCfg)
+	// Linux with 4 KiB pages allows at most 128 KiB per environment
+	// string, including the name, '=' and terminating NUL.
+	if len("NATS_CONFIG=")+len(r.natsConfigJSON)+1 > 128*1024 {
+		err := errors.New("NATS_CONFIG exceeds 128 KiB. For large CA bundles use tls.secret instead of tls.caBundle")
+		b.Status.MarkFilterFailed("NATSConfigTooLarge", "%s", err)
+		return controller.NewPermanentError(err)
+	}
+	var filterTemplate *eventingv1alpha1.DeploymentTemplate
+	var ignoredEnv []string
+	if brokerCfg != nil && brokerCfg.Filter != nil {
+		filterTemplate = brokerCfg.Filter
+		for _, variable := range filterTemplate.Env {
+			if resources.IsControllerNATSEnv(variable.Name) && !slices.Contains(ignoredEnv, variable.Name) {
+				ignoredEnv = append(ignoredEnv, variable.Name)
+			}
+		}
+		slices.Sort(ignoredEnv)
+	}
+	expected, err := r.desiredFilterDeployment(b, streamName, filterTemplate, ignoredEnv)
 	if err != nil {
 		return err
 	}
 
+	var tracked filterDeploymentMetadata
 	existing, err := r.deploymentLister.Deployments(b.Namespace).Get(resources.FilterName(b.Name))
 	switch {
 	case apierrs.IsNotFound(err):
-		return r.createFilterDeployment(ctx, b, expected)
+		if event := r.createFilterDeployment(ctx, b, expected); event != nil {
+			return event
+		}
 	case err != nil:
 		return r.failFilterDeployment(ctx, b, "get", err)
+	default:
+		tracked, err = trackedFilterMetadata(existing)
+		if err != nil {
+			b.Status.MarkFilterFailed("FilterDeploymentFailed", "Failed to decode filter deployment metadata keys: %v", err)
+			return fmt.Errorf("failed to decode filter deployment metadata keys: %w", err)
+		}
+		if event := r.updateFilterDeployment(ctx, b, existing, expected, tracked); event != nil {
+			return event
+		}
 	}
-	return r.updateFilterDeployment(ctx, b, existing, expected)
+	if len(ignoredEnv) > 0 && !slices.Equal(ignoredEnv, tracked.IgnoredEnv) {
+		controller.GetEventRecorder(ctx).Eventf(b, corev1.EventTypeWarning, ReasonFilterEnvIgnored,
+			"Ignoring filter.env overrides for %s because the Broker controller supplies these settings", strings.Join(ignoredEnv, ", "))
+	}
+	return nil
 }
 
 func (r *Reconciler) createFilterDeployment(ctx context.Context, b *eventingv1.Broker, expected *appsv1.Deployment) pkgreconciler.Event {
@@ -453,13 +489,7 @@ func (r *Reconciler) createFilterDeployment(ctx context.Context, b *eventingv1.B
 
 // updateFilterDeployment updates existing if it differs from expected. Metadata
 // added by other controllers, such as the revision annotation, is kept.
-func (r *Reconciler) updateFilterDeployment(ctx context.Context, b *eventingv1.Broker, existing, expected *appsv1.Deployment) pkgreconciler.Event {
-	tracked, err := trackedFilterMetadata(existing)
-	if err != nil {
-		b.Status.MarkFilterFailed("FilterDeploymentFailed", "Failed to decode filter deployment metadata keys: %v", err)
-		return fmt.Errorf("failed to decode filter deployment metadata keys: %w", err)
-	}
-
+func (r *Reconciler) updateFilterDeployment(ctx context.Context, b *eventingv1.Broker, existing, expected *appsv1.Deployment, tracked filterDeploymentMetadata) pkgreconciler.Event {
 	labels := kmap.Union(kmap.ExcludeKeyList(existing.Labels, tracked.Labels), expected.Labels)
 	annotations := kmap.Union(kmap.ExcludeKeyList(existing.Annotations, tracked.Annotations), expected.Annotations)
 
