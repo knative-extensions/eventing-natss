@@ -24,77 +24,67 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"knative.dev/pkg/apis"
-	duckv1 "knative.dev/pkg/apis/duck/v1"
-
-	"knative.dev/eventing/pkg/kncloudevents"
 
 	brokerutils "knative.dev/eventing-natss/pkg/broker/utils"
-	natsTesting "knative.dev/eventing-natss/pkg/channel/jetstream/dispatcher/testing"
+	eventingduckv1 "knative.dev/eventing/pkg/apis/duck/v1"
+	"knative.dev/eventing/pkg/kncloudevents"
 )
 
-// TestNonRetriableResponseSendsToDeadLetterSinkImmediately verifies that a
-// non-retriable subscriber response is sent to the dead letter sink on the
-// first delivery, while retries remain, and that the message is then settled.
+// A permanent subscriber failure goes straight to the dead letter sink.
+// Only the sink should be retried, even when subscriber retries remain.
 func TestNonRetriableResponseSendsToDeadLetterSinkImmediately(t *testing.T) {
-	s := natsTesting.RunBasicJetstreamServer()
-	defer natsTesting.ShutdownJSServerAndRemoveStorage(t, s)
-	conn, js := natsTesting.JsClient(t, s)
-	defer conn.Close()
+	for _, tc := range []struct {
+		name       string
+		retry      *int32
+		sinkStatus int
+		wantCalls  int
+	}{
+		{"accepted", int32Ptr(2), http.StatusAccepted, 1},
+		{"permanent rejection", int32Ptr(2), http.StatusBadRequest, 1},
+		{"retryable failure", int32Ptr(2), http.StatusServiceUnavailable, 3},
+		{"four retries with exponential backoff", int32Ptr(4), http.StatusServiceUnavailable, 5},
+		{"zero retries", int32Ptr(0), http.StatusServiceUnavailable, 1},
+		{"unset retries", nil, http.StatusServiceUnavailable, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var subscriberCalls atomic.Int64
+			subscriber := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				subscriberCalls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+			}))
+			t.Cleanup(subscriber.Close)
 
-	const namespace, brokerName, triggerUID = "default", "non-retriable-broker", "non-retriable-trigger-uid"
-	streamName, consumerName := setupStreamAndConsumer(t, js, namespace, brokerName, triggerUID)
+			var sinkCalls atomic.Int64
+			sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sinkCalls.Add(1)
+				w.WriteHeader(tc.sinkStatus)
+			}))
+			t.Cleanup(sink.Close)
 
-	var subscriberCalls atomic.Int64
-	subscriberServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		subscriberCalls.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-	}))
-	defer subscriberServer.Close()
+			policy, delay := eventingduckv1.BackoffPolicyExponential, "PT1S"
+			retry, err := kncloudevents.RetryConfigFromDeliverySpec(eventingduckv1.DeliverySpec{
+				Retry: tc.retry, BackoffPolicy: &policy, BackoffDelay: &delay,
+			})
+			require.NoError(t, err)
+			// Record the configured delays without making the test sleep.
+			backoff := retry.Backoff
+			delays := make(chan time.Duration, 10)
+			retry.Backoff = func(attempt int, resp *http.Response) time.Duration {
+				delays <- backoff(attempt, resp)
+				return 0
+			}
+			const timeout = time.Second
+			_, js, stream, consumer := subscribeTimeoutTest(t, subscriber.URL, "", sink.URL,
+				&retry, timeout, brokerutils.ConsumerAckWait(timeout))
+			publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName("default", "timeout-broker"), "non-retriable-event")
+			waitTimeoutMessageSettled(t, js, stream, consumer)
 
-	var deadLetterCalls atomic.Int64
-	deadLetterServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		deadLetterCalls.Add(1)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer deadLetterServer.Close()
-
-	cm := newConsumerManagerForTest(t, conn, js, &ConsumerManagerConfig{
-		FetchBatchSize: 1,
-		FetchTimeout:   20 * time.Millisecond,
-		MaxConcurrency: 1,
-	})
-	defer cm.Close() //nolint:errcheck
-
-	subscriberURL, _ := apis.ParseURL(subscriberServer.URL)
-	deadLetterURL, _ := apis.ParseURL(deadLetterServer.URL)
-	if err := cm.SubscribeTrigger(
-		makeTriggerWithUID(namespace, "non-retriable-trigger", brokerName, triggerUID),
-		makeTestBrokerForNats(namespace, brokerName),
-		duckv1.Addressable{URL: subscriberURL},
-		nil,
-		&duckv1.Addressable{URL: deadLetterURL},
-		// Retries remain after the first delivery, so it is not the last try.
-		&kncloudevents.RetryConfig{RetryMax: 3},
-		nil,
-	); err != nil {
-		t.Fatalf("SubscribeTrigger: %v", err)
-	}
-
-	publishStructuredCE(t, js, brokerutils.BrokerPublishSubjectName(namespace, brokerName), "non-retriable-event")
-
-	// The DLS send completes before the message is settled. Once nothing is
-	// pending or awaiting ack, the message cannot be redelivered, so the call
-	// counts below are final.
-	require.Eventually(t, func() bool {
-		info, err := js.ConsumerInfo(streamName, consumerName)
-		return err == nil && info.NumAckPending == 0 && info.NumPending == 0
-	}, 5*time.Second, 10*time.Millisecond, "message was not settled")
-
-	if got := subscriberCalls.Load(); got != 1 {
-		t.Errorf("subscriber calls = %d, want 1", got)
-	}
-	if got := deadLetterCalls.Load(); got != 1 {
-		t.Errorf("dead letter sink calls = %d, want 1", got)
+			require.EqualValues(t, 1, subscriberCalls.Load())
+			require.EqualValues(t, tc.wantCalls, sinkCalls.Load())
+			require.Len(t, delays, tc.wantCalls-1)
+			for i := range tc.wantCalls - 1 {
+				require.Equal(t, time.Second<<i, <-delays)
+			}
+		})
 	}
 }

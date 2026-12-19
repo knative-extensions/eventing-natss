@@ -382,31 +382,19 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 
 	result := determineNatsResult(dispatchInfo.ResponseCode, err)
 
-	// Give a following reply or dead letter request a fresh AckWait window.
-	// Ordinary acknowledgements and retries do not need this extra write.
-	if (protocol.IsACK(result) && config.brokerIngressURL != nil && len(dispatchInfo.ResponseBody) > 0) ||
-		(!protocol.IsACK(result) && lastTry && config.deadLetterSink != nil) {
-		if err := msg.InProgress(); err != nil {
-			logger.Warnw("failed to extend AckWait before follow-up request", zap.Error(err))
-		}
-	}
-	ctx, cancel := settleContext(ctx, config)
-	defer cancel()
-
-	// Extract pass-through headers (tracing, knative-*, x-b3-*, etc.) from
-	// the subscriber's response so they are available in every code path.
-	responseHeaders := eventingutils.PassThroughHeaders(dispatchInfo.ResponseHeader)
-
-	// Decorate the active span with the delivery attempt. The span was started
-	// in doHandle; SpanFromContext returns the same one. Per-branch nats.result
-	// is set inside the switch so each label reflects the path actually taken
-	// (e.g. NACK on lastTry with no DLS does NOT visit the dead-letter sink).
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(attribute.Int("delivery.attempt", retryNumber))
 
 	// Handle ack/nack/term based on result
 	switch {
 	case protocol.IsACK(result):
+		if config.brokerIngressURL != nil && len(dispatchInfo.ResponseBody) > 0 {
+			if err := msg.InProgress(); err != nil {
+				logger.Warnw("failed to extend AckWait before forwarding reply", zap.Error(err))
+			}
+		}
+		ctx, cancel := settleContext(ctx, config)
+		defer cancel()
 		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberSuccess, err)
 		span.SetAttributes(attribute.String("nats.result", "ack"))
 		// If the subscriber returned a CloudEvent response, forward it to broker ingress for re-routing.
@@ -417,7 +405,7 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 			} else if responseEvent != nil {
 				replyDispatchInfo, replyErr := h.dispatcher.SendEvent(ctx, *responseEvent, *config.brokerIngressURL,
 					kncloudevents.WithRetryConfig(&defaultRetry),
-					kncloudevents.WithHeader(responseHeaders),
+					kncloudevents.WithHeader(eventingutils.PassThroughHeaders(dispatchInfo.ResponseHeader)),
 					kncloudevents.WithTransformers(&te),
 				)
 				if replyErr != nil {
@@ -431,25 +419,16 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 		if err := msg.Ack(nats.Context(ctx)); err != nil {
 			logger.Errorw("failed to ack message", zap.Error(err))
 		}
+		return dispatchInfo, err
 	case protocol.IsNACK(result):
-		result := deliveryResultSubscriberRetry
+		subscriberResult := deliveryResultSubscriberRetry
 		if errors.Is(err, context.DeadlineExceeded) {
-			result = deliveryResultSubscriberTimeout
+			subscriberResult = deliveryResultSubscriberTimeout
 		}
-		h.recordDispatchAttempt(ctx, attempt, result, err)
-		if lastTry {
-			if config.deadLetterSink != nil {
-				h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
-				span.SetAttributes(attribute.String("nats.result", "ack_after_dls"))
-			} else {
-				span.SetAttributes(attribute.String("nats.result", "ack_retries_exhausted"))
-			}
-
-			// Ack after DLS attempt
-			if err := msg.Ack(nats.Context(ctx)); err != nil {
-				logger.Errorw("failed to ack message after last retry", zap.Error(err))
-			}
-		} else {
+		h.recordDispatchAttempt(ctx, attempt, subscriberResult, err)
+		if !lastTry {
+			ctx, cancel := settleContext(ctx, config)
+			defer cancel()
 			span.SetAttributes(attribute.String("nats.result", "nak"))
 			// Nack for retry
 			response := &http.Response{
@@ -460,29 +439,104 @@ func (h *TriggerHandler) dispatchEvent(ctx context.Context, event *cloudevents.E
 			if err := msg.NakWithDelay(nakDelay, nats.Context(ctx)); err != nil {
 				logger.Errorw("failed to nack message", zap.Error(err))
 			}
+			return dispatchInfo, err
 		}
 	default:
-		// Non-retriable response: retrying cannot succeed, so dead-letter the
-		// event right away (if configured) and terminate the message.
 		h.recordDispatchAttempt(ctx, attempt, deliveryResultSubscriberPermanent, err)
+	}
+
+	// Both exhausted retries and permanent failures go straight to the sink.
+	// Only settle the original message once dead letter delivery is complete.
+	if config.deadLetterSink != nil && !h.sendToDeadLetterSink(ctx, *event, msg, config, additionalHeaders, &te) {
+		return dispatchInfo, err
+	}
+
+	ctx, cancel := settleContext(ctx, config)
+	defer cancel()
+	if protocol.IsNACK(result) {
 		if config.deadLetterSink != nil {
-			h.sendToDeadLetterSink(ctx, *event, *config.deadLetterSink, additionalHeaders, &te)
+			span.SetAttributes(attribute.String("nats.result", "ack_after_dls"))
+		} else {
+			span.SetAttributes(attribute.String("nats.result", "ack_retries_exhausted"))
+		}
+		if err := msg.Ack(nats.Context(ctx)); err != nil {
+			logger.Errorw("failed to ack message after last retry", zap.Error(err))
+		}
+	} else {
+		if config.deadLetterSink != nil {
 			span.SetAttributes(attribute.String("nats.result", "term_after_dls"))
 		} else {
 			span.SetAttributes(attribute.String("nats.result", "term"))
 		}
-
 		if err := msg.Term(nats.Context(ctx)); err != nil {
 			logger.Errorw("failed to term message", zap.Error(err))
 		}
 	}
-
 	return dispatchInfo, err
 }
 
-func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudevents.Event, sink duckv1.Addressable, headers http.Header, te *TypeExtractorTransformer) {
-	retry, attempt := h.startDispatchAttempt(ctx, &defaultRetry)
-	info, err := h.dispatcher.SendEvent(ctx, event, sink,
+// sendToDeadLetterSink returns false if shutdown interrupted delivery. A
+// permanent sink failure or exhausted sink retries still settle the message.
+func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudevents.Event, msg *nats.Msg, config *handlerConfig, headers http.Header, te *TypeExtractorTransformer) bool {
+	logger := logging.FromContext(ctx)
+	if err := msg.InProgress(); err != nil {
+		logger.Warnw("failed to extend AckWait before dead letter delivery", zap.Error(err))
+	}
+
+	// Start with the full delivery policy, regardless of how many subscriber
+	// attempts JetStream has already made. Never mutate the shared snapshot.
+	cfg := kncloudevents.NoRetries()
+	if config.retryConfig != nil {
+		cfg = *config.retryConfig
+	}
+	if cfg.CheckRetry == nil {
+		cfg.CheckRetry = kncloudevents.SelectiveRetry
+	}
+	if cfg.Backoff == nil {
+		cfg.Backoff = kncloudevents.NoRetries().Backoff
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = config.requestTimeout()
+	}
+	parent := ctx
+	ctx, stop := deadLetterContext(ctx, msg, brokerutils.ConsumerAckWait(cfg.RequestTimeout))
+	defer stop()
+
+	// Give an HTTP request time to finish on shutdown, but do not hold
+	// up Trigger deletion while waiting for the next attempt.
+	policy := cfg
+	cfg.RetryAfterMaxDuration = nil // The delay below already includes Retry-After.
+	var stopWatching func() bool
+	defer func() {
+		if stopWatching != nil {
+			stopWatching()
+		}
+	}()
+	cfg.Backoff = func(attempt int, resp *http.Response) time.Duration {
+		if stopWatching != nil {
+			stopWatching()
+		}
+		// Only Backoff means a retry is still available. A failure on
+		// the last attempt must still settle the message during shutdown.
+		delay := jsutils.CalculateNakDelayForRetryNumber(attempt+1, &policy, resp)
+		if parent.Err() != nil {
+			stop()
+			return 0
+		}
+		if delay <= 0 {
+			return 0
+		}
+		retryAt := time.Now().Add(delay)
+		stopWatching = context.AfterFunc(parent, func() {
+			if time.Now().Before(retryAt) {
+				stop()
+			}
+		})
+		return delay
+	}
+
+	retry, attempt := h.startDispatchAttempt(ctx, &cfg)
+	info, err := h.dispatcher.SendEvent(ctx, event, *config.deadLetterSink,
 		kncloudevents.WithRetryConfig(retry),
 		kncloudevents.WithHeader(headers),
 		kncloudevents.WithTransformers(te),
@@ -490,12 +544,49 @@ func (h *TriggerHandler) sendToDeadLetterSink(ctx context.Context, event cloudev
 	result := deliveryResultDeadLetterSuccess
 	if err != nil {
 		result = deliveryResultDeadLetterFailure
-		logging.FromContext(ctx).Errorw("failed to send to dead letter sink",
+		logger.Errorw("failed to send to dead letter sink",
 			zap.Error(err),
 			zap.Int("response_code", info.ResponseCode),
 		)
 	}
 	h.recordDispatchAttempt(ctx, attempt, result, err)
+	return !errors.Is(err, context.Canceled)
+}
+
+// Retries and backoff can span multiple AckWait windows. Keep the original
+// delivery pending, but allow at most one more window once shutdown begins.
+func deadLetterContext(ctx context.Context, msg *nats.Msg, ackWait time.Duration) (context.Context, context.CancelFunc) {
+	delivery, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		// A timeout change can shorten AckWait during backoff.
+		// Even the shortest configured window includes AckWaitMargin.
+		ticker := time.NewTicker(min(ackWait, brokerutils.AckWaitMargin) / 2)
+		defer ticker.Stop()
+		shutdown := ctx.Done()
+		var deadline <-chan time.Time
+		for {
+			select {
+			case <-delivery.Done():
+				return
+			case <-shutdown:
+				shutdown = nil
+				deadline = time.After(ackWait)
+			case <-deadline:
+				cancel()
+				return
+			case <-ticker.C:
+				if err := msg.InProgress(); err != nil {
+					logging.FromContext(ctx).Warnw("failed to extend AckWait during dead letter delivery", zap.Error(err))
+				}
+			}
+		}
+	}()
+	return delivery, func() {
+		cancel()
+		<-done
+	}
 }
 
 // Values of the kn.eventing.delivery.result attribute of the dispatch attempts counter.
@@ -613,14 +704,17 @@ func determineNatsResult(responseCode int, err error) protocol.Result {
 	return result
 }
 
-// settleContext preserves tracing and logging while allowing reply forwarding,
-// dead letter delivery and message settlement to finish after shutdown starts.
+// settleContext preserves tracing and logging while allowing reply forwarding
+// and message settlement to finish after shutdown starts.
 func settleContext(ctx context.Context, config *handlerConfig) (context.Context, context.CancelFunc) {
-	var timeout time.Duration
-	if config.noRetryConfig != nil {
-		timeout = config.noRetryConfig.RequestTimeout
+	return context.WithTimeout(context.WithoutCancel(ctx), brokerutils.ConsumerAckWait(config.requestTimeout()))
+}
+
+func (config *handlerConfig) requestTimeout() time.Duration {
+	if config.noRetryConfig != nil && config.noRetryConfig.RequestTimeout > 0 {
+		return config.noRetryConfig.RequestTimeout
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), brokerutils.ConsumerAckWait(timeout))
+	return brokerutils.DefaultDeliveryTimeout
 }
 
 // buildTriggerFilter builds a filter from the trigger spec.
