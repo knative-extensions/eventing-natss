@@ -159,15 +159,34 @@ func (d *Dispatcher) ReconcileConsumers(ctx context.Context, config ChannelConfi
 			delete(d.consumers, types.UID(uid))
 			subErrs.AddError(uid, consumer.Close())
 		}
+		// ObserveDeletion has no stream name. Only local cleanup remains.
+		if config.StreamName == "" {
+			continue
+		}
+		name := d.consumerNameFunc(uid)
+		var err error
 		if isLeader {
-			err := d.js.DeleteConsumer(config.StreamName, d.consumerNameFunc(uid))
-			if !errors.Is(err, nats.ErrConsumerNotFound) && !errors.Is(err, nats.ErrStreamNotFound) {
-				subErrs.AddError(uid, err)
-			}
+			err = d.js.DeleteConsumer(config.StreamName, name)
+		} else {
+			// An observer may take over before the leader finishes deleting.
+			_, err = d.js.ConsumerInfo(config.StreamName, name)
+		}
+		if errors.Is(err, nats.ErrConsumerNotFound) || errors.Is(err, nats.ErrStreamNotFound) {
+			continue
+		}
+		if !isLeader || err != nil {
+			nextSubs.Insert(uid)
+		}
+		if err != nil {
+			subErrs.AddError(uid, fmt.Errorf("reconcile removal of consumer %s: %w", name, err))
 		}
 	}
 
-	d.channelSubscribers[channelNamespacedName] = nextSubs
+	if len(nextSubs) == 0 {
+		delete(d.channelSubscribers, channelNamespacedName)
+	} else {
+		d.channelSubscribers[channelNamespacedName] = nextSubs
+	}
 	if len(subErrs) > 0 {
 		return subErrs
 	}
