@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -451,6 +452,74 @@ func TestUnsubscribeTriggerWaitsForFetchLoopBeforeTeardown(t *testing.T) {
 		"unsubscribe",
 		"cleanup",
 	)
+}
+
+type controlledPullSubscription struct {
+	fetchStarted chan struct{}
+	result       chan error
+}
+
+func (s *controlledPullSubscription) Fetch(ctx context.Context, _ int) ([]*nats.Msg, error) {
+	s.fetchStarted <- struct{}{}
+	select {
+	case err := <-s.result:
+		return nil, err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (*controlledPullSubscription) Unsubscribe() error { return nil }
+
+func TestFetchLoopBacksOffOnlyWhileConsumerIsUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pull := &controlledPullSubscription{fetchStarted: make(chan struct{}), result: make(chan error)}
+		ts := &TriggerSubscription{
+			subscription:   pull,
+			fetchBatchSize: 1,
+			fetchTimeout:   time.Minute,
+			maxConcurrency: 1,
+			dispatchCtx:    t.Context(),
+		}
+		startFetchLoop(&ConsumerManager{logger: zap.NewNop().Sugar()}, ts)
+		defer ts.cancel()
+		<-pull.fetchStarted
+
+		checkRetry := func(result error, want time.Duration) {
+			t.Helper()
+			start := time.Now()
+			pull.result <- result
+			select {
+			case <-pull.fetchStarted:
+				require.Equal(t, want, time.Since(start), "retry delay after %v", result)
+			case <-time.After(6 * time.Second):
+				t.Fatalf("no retry after %v", result)
+			}
+		}
+
+		checkRetry(nats.ErrConsumerDeleted, 200*time.Millisecond)
+		for _, delay := range []time.Duration{
+			400 * time.Millisecond, 800 * time.Millisecond,
+			1600 * time.Millisecond, 3200 * time.Millisecond,
+			5 * time.Second, 5 * time.Second,
+		} {
+			checkRetry(nats.ErrNoResponders, delay)
+		}
+
+		for _, result := range []error{nil, nats.ErrTimeout, context.DeadlineExceeded} {
+			checkRetry(result, 0)
+			checkRetry(nats.ErrNoResponders, 200*time.Millisecond)
+		}
+		checkRetry(errors.New("transient fetch error"), 200*time.Millisecond)
+
+		// Stop while the next retry is still waiting.
+		pull.result <- nats.ErrNoResponders
+		synctest.Wait()
+		start := time.Now()
+		ts.stop()
+		<-ts.done
+		require.Zero(t, time.Since(start))
+	})
 }
 
 func TestFetchLoopHandsOffMessagesFetchedBeforeStopping(t *testing.T) {

@@ -576,6 +576,8 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 	// generation's values are fixed for the loop's lifetime.
 	done, sem := ts.done, ts.sem
 	fetchBatchSize, fetchTimeout := ts.fetchBatchSize, ts.fetchTimeout
+	const defaultRetryDelay = 200 * time.Millisecond
+	unavailableBackoff := defaultRetryDelay
 	var nextUnavailableWarning time.Time
 	defer close(done)
 
@@ -619,6 +621,7 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 				return
 			}
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				unavailableBackoff = defaultRetryDelay
 				nextUnavailableWarning = time.Time{}
 				continue
 			}
@@ -626,9 +629,13 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 				logger.Warnw("subscription closed, stopping fetch loop", zap.Error(err))
 				return
 			}
-			// A bound pull subscription addresses the durable by name. Keep
-			// pulling across recreation, until the Trigger itself is removed.
+			retryDelay := defaultRetryDelay
+			// A bound pull subscription addresses the durable by name. Back
+			// off while waiting for the Trigger controller to recreate it.
 			if errors.Is(err, nats.ErrConsumerDeleted) || errors.Is(err, nats.ErrNoResponders) {
+				retryDelay = unavailableBackoff
+				unavailableBackoff = min(2*unavailableBackoff, 5*time.Second)
+
 				// Trigger deletion normally removes the durable first. Warn
 				// only if pulls keep failing after the initial grace period.
 				if nextUnavailableWarning.IsZero() {
@@ -642,13 +649,14 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 				logger.Errorw("error fetching messages", zap.Error(err))
 			}
 			select {
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(retryDelay):
 			case <-stopCtx.Done():
 				return
 			}
 			continue
 		}
 
+		unavailableBackoff = defaultRetryDelay
 		nextUnavailableWarning = time.Time{}
 		if ts.dispatchCtx.Err() != nil {
 			nakUndispatched(msgs, time.Until(requestDeadline), logger)
