@@ -576,6 +576,9 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 	// generation's values are fixed for the loop's lifetime.
 	done, sem := ts.done, ts.sem
 	fetchBatchSize, fetchTimeout := ts.fetchBatchSize, ts.fetchTimeout
+	const defaultRetryDelay = 200 * time.Millisecond
+	unavailableBackoff := defaultRetryDelay
+	var nextUnavailableWarning time.Time
 	defer close(done)
 
 	for {
@@ -618,21 +621,43 @@ func (m *ConsumerManager) fetchLoop(stopCtx, fetchCtx context.Context, ts *Trigg
 				return
 			}
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+				unavailableBackoff = defaultRetryDelay
+				nextUnavailableWarning = time.Time{}
 				continue
 			}
-			if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrConsumerDeleted) || errors.Is(err, nats.ErrBadSubscription) {
+			if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrBadSubscription) {
 				logger.Warnw("subscription closed, stopping fetch loop", zap.Error(err))
 				return
 			}
-			logger.Errorw("error fetching messages", zap.Error(err))
+			retryDelay := defaultRetryDelay
+			// A bound pull subscription addresses the durable by name. Back
+			// off while waiting for the Trigger controller to recreate it.
+			if errors.Is(err, nats.ErrConsumerDeleted) || errors.Is(err, nats.ErrNoResponders) {
+				retryDelay = unavailableBackoff
+				unavailableBackoff = min(2*unavailableBackoff, 5*time.Second)
+
+				// Trigger deletion normally removes the durable first. Warn
+				// only if pulls keep failing after the initial grace period.
+				if nextUnavailableWarning.IsZero() {
+					logger.Debugw("consumer unavailable during fetch", zap.Error(err))
+					nextUnavailableWarning = time.Now().Add(5 * time.Second)
+				} else if time.Now().After(nextUnavailableWarning) {
+					logger.Warnw("consumer still unavailable during fetch", zap.Error(err))
+					nextUnavailableWarning = time.Now().Add(time.Minute)
+				}
+			} else {
+				logger.Errorw("error fetching messages", zap.Error(err))
+			}
 			select {
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(retryDelay):
 			case <-stopCtx.Done():
 				return
 			}
 			continue
 		}
 
+		unavailableBackoff = defaultRetryDelay
+		nextUnavailableWarning = time.Time{}
 		if ts.dispatchCtx.Err() != nil {
 			nakUndispatched(msgs, time.Until(requestDeadline), logger)
 			return
