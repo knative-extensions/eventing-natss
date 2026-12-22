@@ -32,8 +32,7 @@ const (
 
 	// AckWaitMargin is how much longer a consumer's AckWait is than the
 	// delivery timeout, so that the filter settles a message before JetStream
-	// redelivers it. The margin also covers a reply or dead letter request
-	// that follows the subscriber request.
+	// redelivers it. The filter renews this window during dead letter delivery.
 	AckWaitMargin = 10 * time.Second
 )
 
