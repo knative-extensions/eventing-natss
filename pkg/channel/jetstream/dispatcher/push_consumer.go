@@ -55,8 +55,7 @@ type PushConsumer struct {
 	dispatchDuration metric.Float64Histogram
 	tracer           trace.Tracer
 
-	jsSub            *nats.Subscription
-	natsConsumerInfo *nats.ConsumerInfo
+	jsSub *nats.Subscription
 
 	logger *zap.SugaredLogger
 	ctx    context.Context
@@ -70,9 +69,11 @@ func (c *PushConsumer) ConsumerType() ConsumerType {
 }
 
 func (c *PushConsumer) UpdateSubscription(_ *ChannelConfig, sub Subscription) {
-	//// wait for any pending messages to be processed with the old subscription
-	//c.subMu.Lock()
-	//defer c.subMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sub.ackWait == 0 {
+		sub.ackWait = c.sub.ackWait
+	}
 	c.sub = sub
 }
 
@@ -84,7 +85,6 @@ func (c *PushConsumer) Close() error {
 	}
 
 	c.closed = true
-
 	// TODO: should we wait for messages to finish and c.jsSub.IsValid() to return false?
 	return c.jsSub.Drain()
 }
@@ -98,11 +98,11 @@ func (c *PushConsumer) MsgHandler(msg *nats.Msg) {
 	}()
 }
 
-// doHandle forwards the received event to the subscriber, the return has three outcomes:
-// - Ack (includes `nil`): the event was successfully delivered to the subscriber
-// - Nack: the event was not delivered to the subscriber, but it can be retried
-// - any other error: the event should be terminated and not retried
 func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
+	c.mu.Lock()
+	sub := c.sub
+	c.mu.Unlock()
+
 	logger := logging.FromContext(ctx)
 
 	if logger.Desugar().Core().Enabled(zap.DebugLevel) {
@@ -128,8 +128,8 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 		ctx,
 		eventingtracing.SubscriptionMessagingDestination(
 			types.NamespacedName{
-				Name:      c.sub.Name,
-				Namespace: c.sub.Namespace,
+				Name:      sub.Name,
+				Namespace: sub.Namespace,
 			},
 		),
 		"send",
@@ -137,7 +137,7 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 	ctx = observability.WithMinimalEventLabels(ctx, event)
 
 	ctx = tracing.ParseSpanContext(ctx, event)
-	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(c.sub.UID))
+	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(sub.UID))
 	defer func() {
 		if span.IsRecording() {
 			// add full event labels here so that they only populate the span, and not any metrics
@@ -154,12 +154,12 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 		c.dispatcher,
 		ctx,
 		message,
-		c.sub.Subscriber,
-		c.natsConsumerInfo.Config.AckWait,
+		sub.Subscriber,
+		sub.ackWait,
 		msg,
-		WithReply(c.sub.Reply),
-		WithDeadLetterSink(c.sub.DeadLetter),
-		WithRetryConfig(c.sub.RetryConfig),
+		WithReply(sub.Reply.DeepCopy()),
+		WithDeadLetterSink(sub.DeadLetter.DeepCopy()),
+		WithRetryConfig(sub.RetryConfig),
 		WithTransformers(&te),
 		WithHeader(additionalHeaders),
 	)

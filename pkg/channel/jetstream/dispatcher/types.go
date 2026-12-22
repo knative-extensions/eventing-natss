@@ -69,6 +69,7 @@ type Subscription struct {
 	UID types.UID
 	fanout.Subscription
 	PullSubscription *PullSubscription
+	ackWait          time.Duration // JetStream acknowledgement window for this subscription revision.
 }
 
 type PullSubscription struct {
