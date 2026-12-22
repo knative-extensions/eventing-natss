@@ -78,7 +78,7 @@ func TestProcessDispatchResultRetriesPerSpec(t *testing.T) {
 			defer cancel()
 			// A nil retry config makes the NAK delay zero, so a retried
 			// message is redelivered at once.
-			processDispatchResult(ctx, msgs[0], nil, 1,
+			processDispatchFailure(ctx, msgs[0], nil, 1,
 				&kncloudevents.DispatchInfo{ResponseCode: tt.code}, jsutils.IsRetriableStatusCode(tt.code), errors.New("delivery failed"))
 
 			redelivered, err := sub.Fetch(1, nats.MaxWait(500*time.Millisecond))

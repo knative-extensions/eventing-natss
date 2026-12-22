@@ -18,15 +18,25 @@ package dispatcher
 import (
 	"context"
 	nethttp "net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 
 	"knative.dev/eventing/pkg/channel/fanout"
+	"knative.dev/eventing/pkg/eventingtls"
 	"knative.dev/eventing/pkg/kncloudevents"
+	"knative.dev/eventing/pkg/observability"
+	"knative.dev/pkg/apis"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -179,5 +189,153 @@ func createChannelConfig(nc *v1alpha1.NatsJetStreamChannel, subs ...Subscription
 		HostName:               "a.b.c.d",
 		ConsumerConfigTemplate: nc.Spec.ConsumerConfigTemplate,
 		Subscriptions:          subs,
+	}
+}
+
+func TestPushDeliveryLabelsIdentifyChannel(t *testing.T) {
+	s := dispatchertesting.RunBasicJetstreamServer()
+	defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := dispatchertesting.JsClient(t, s)
+	defer conn.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	target := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.WriteHeader(nethttp.StatusAccepted)
+	}))
+	defer target.Close()
+	labeler := &otelhttp.Labeler{}
+	ctx := otelhttp.ContextWithLabeler(logging.WithLogger(t.Context(), zap.NewNop().Sugar()), labeler)
+	d := &Dispatcher{js: js, dispatcher: kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, nil),
+		consumerNameFunc: utils.ConsumerName, consumerSubjectFunc: utils.ConsumerSubjectName, consumers: make(map[types.UID]Consumer)}
+	config := ChannelConfig{StreamName: "ORDERS", ChannelReference: channel.ChannelReference{Name: "orders", Namespace: "store"}}
+	sub := Subscription{UID: "worker"}
+	sub.Subscriber.URL, err = apis.ParseURL(target.URL)
+	require.NoError(t, err)
+	_, err = d.subscribe(ctx, config, sub, true)
+	require.NoError(t, err)
+	defer d.consumers[sub.UID].Close() //nolint:errcheck
+	_, err = js.Publish("orders", []byte(`{"specversion":"1.0","id":"1","type":"test","source":"/test"}`))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		info, err := js.ConsumerInfo(config.StreamName, utils.ConsumerName(string(sub.UID)))
+		return err == nil && info.AckFloor.Stream == 1
+	}, 3*time.Second, 10*time.Millisecond)
+	require.Contains(t, labeler.Get(), observability.ChannelName.With(config.Name))
+	require.Contains(t, labeler.Get(), observability.ChannelNamespace.With(config.Namespace))
+}
+
+func newTestDispatcher(js nats.JetStreamContext) *Dispatcher {
+	return &Dispatcher{
+		js:                  js,
+		consumerNameFunc:    utils.ConsumerName,
+		consumerSubjectFunc: utils.ConsumerSubjectName,
+		consumers:           make(map[types.UID]Consumer),
+		pendingAckWaits:     make(map[types.UID]ackWaitChange),
+		channelSubscribers:  make(map[types.NamespacedName]sets.Set[string]),
+	}
+}
+
+func TestReconcileTracksExistingConsumerAfterRejectedUpdate(t *testing.T) {
+	s := dispatchertesting.RunBasicJetstreamServer()
+	defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+	conn, js := dispatchertesting.JsClient(t, s)
+	defer conn.Close()
+	_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+	require.NoError(t, err)
+	name := utils.ConsumerName("worker")
+	_, err = js.AddConsumer("ORDERS", &nats.ConsumerConfig{
+		Durable: name, AckPolicy: nats.AckExplicitPolicy, DeliverPolicy: nats.DeliverNewPolicy,
+	})
+	require.NoError(t, err)
+
+	// A new dispatcher cannot change the durable's delivery policy.
+	d := newTestDispatcher(js)
+	cfg := ChannelConfig{
+		StreamName:       "ORDERS",
+		ChannelReference: channel.ChannelReference{Name: "orders", Namespace: "default"},
+		Subscriptions:    []Subscription{{UID: "worker"}},
+	}
+	require.Error(t, d.ReconcileConsumers(t.Context(), cfg, true))
+	require.Empty(t, d.consumers)
+	cfg.Subscriptions = nil
+	require.NoError(t, d.ReconcileConsumers(t.Context(), cfg, true))
+	_, err = js.ConsumerInfo("ORDERS", name)
+	require.ErrorIs(t, err, nats.ErrConsumerNotFound)
+}
+
+type timeoutOnAddConsumer struct {
+	nats.JetStreamContext
+	createBeforeTimeout bool
+}
+
+func (js timeoutOnAddConsumer) AddConsumer(stream string, cfg *nats.ConsumerConfig, opts ...nats.JSOpt) (*nats.ConsumerInfo, error) {
+	if js.createBeforeTimeout {
+		if _, err := js.JetStreamContext.AddConsumer(stream, cfg, opts...); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nats.ErrTimeout
+}
+
+func TestReconcileAfterAddConsumerTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		created bool
+		retry   bool
+	}{
+		{name: "remove after lost response", created: true},
+		{name: "remove when creation never reached JetStream"},
+		{name: "reuse the durable after lost response", created: true, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := dispatchertesting.RunBasicJetstreamServer()
+			defer dispatchertesting.ShutdownJSServerAndRemoveStorage(t, s)
+			conn, js := dispatchertesting.JsClient(t, s)
+			defer conn.Close()
+			_, err := js.AddStream(&nats.StreamConfig{Name: "ORDERS", Subjects: []string{"orders"}, Storage: nats.MemoryStorage})
+			require.NoError(t, err)
+
+			d := newTestDispatcher(timeoutOnAddConsumer{JetStreamContext: js, createBeforeTimeout: tc.created})
+			cfg := ChannelConfig{
+				StreamName:       "ORDERS",
+				ChannelReference: channel.ChannelReference{Name: "orders", Namespace: "default"},
+				Subscriptions:    []Subscription{{UID: "worker"}},
+			}
+			ctx := logging.WithLogger(t.Context(), logtesting.TestLogger(t))
+			require.Error(t, d.ReconcileConsumers(ctx, cfg, true))
+			require.Empty(t, d.consumers)
+			name := utils.ConsumerName("worker")
+			before, err := js.ConsumerInfo(cfg.StreamName, name)
+			if tc.created {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, nats.ErrConsumerNotFound)
+			}
+
+			if tc.retry {
+				var calls atomic.Int32
+				target := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+					calls.Add(1)
+					w.WriteHeader(nethttp.StatusAccepted)
+				}))
+				defer target.Close()
+				cfg.Subscriptions[0].Subscriber.URL, err = apis.ParseURL(target.URL)
+				require.NoError(t, err)
+				d.dispatcher = kncloudevents.NewDispatcher(eventingtls.ClientConfig{}, nil)
+				require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
+				_, err = js.Publish("orders", []byte(`{"specversion":"1.0","id":"1","type":"order","source":"/orders"}`))
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					info, err := js.ConsumerInfo(cfg.StreamName, name)
+					return err == nil && info.Created.Equal(before.Created) && info.AckFloor.Stream == 1
+				}, 3*time.Second, 10*time.Millisecond)
+				require.Equal(t, int32(1), calls.Load())
+			}
+
+			cfg.Subscriptions = nil
+			require.NoError(t, d.ReconcileConsumers(ctx, cfg, true))
+			_, err = js.ConsumerInfo(cfg.StreamName, name)
+			require.ErrorIs(t, err, nats.ErrConsumerNotFound)
+		})
 	}
 }

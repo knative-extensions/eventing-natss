@@ -35,6 +35,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/apimachinery/pkg/types"
 
+	jsutils "knative.dev/eventing-natss/pkg/channel/jetstream/utils"
 	"knative.dev/eventing-natss/pkg/tracing"
 
 	"github.com/nats-io/nats.go"
@@ -62,7 +63,7 @@ var (
 
 func init() {
 	fetchSize, err := strconv.Atoi(os.Getenv(fetchBatchSizeEnv))
-	if err == nil {
+	if err == nil && fetchSize > 0 {
 		FetchBatchSize = fetchSize
 	}
 }
@@ -74,8 +75,7 @@ type PullConsumer struct {
 	dispatchDuration metric.Float64Histogram
 	tracer           trace.Tracer
 
-	natsConsumer     *nats.Subscription
-	natsConsumerInfo *nats.ConsumerInfo
+	natsConsumer *nats.Subscription
 
 	logger *zap.SugaredLogger
 
@@ -89,12 +89,13 @@ type PullConsumer struct {
 }
 
 func NewPullConsumer(ctx context.Context, consumer *nats.Subscription, subscription Subscription, dispatcher *kncloudevents.Dispatcher, channelConfig *ChannelConfig) (*PullConsumer, error) {
-	consumerInfo, err := consumer.ConsumerInfo()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get consumer info: %w", err)
+	if subscription.ackWait == 0 {
+		info, err := consumer.ConsumerInfo()
+		if err != nil {
+			return nil, fmt.Errorf("get pull consumer info: %w", err)
+		}
+		subscription.ackWait = info.Config.AckWait
 	}
-
-	logger := logging.FromContext(ctx)
 	updatePullSubscriptionConfig(channelConfig, &subscription)
 
 	tp := otel.GetTracerProvider()
@@ -106,18 +107,16 @@ func NewPullConsumer(ctx context.Context, consumer *nats.Subscription, subscript
 		channelName:      channelConfig.Name,
 		tracer:           tp.Tracer(scopeName),
 
-		natsConsumer:     consumer,
-		natsConsumerInfo: consumerInfo,
-
-		logger: logger,
-
-		sub: subscription,
+		natsConsumer: consumer,
+		logger:       logging.FromContext(ctx),
+		sub:          subscription,
 
 		closing: make(chan struct{}),
 		closed:  make(chan struct{}),
 	}
 
 	meter := mp.Meter(scopeName)
+	var err error
 	c.dispatchDuration, err = meter.Float64Histogram(
 		"kn.eventing.dispatch.duration",
 		metric.WithDescription("The duration to dispatch the event"),
@@ -135,49 +134,63 @@ func (c *PullConsumer) ConsumerType() ConsumerType {
 	return PullConsumerType
 }
 
-// Start begins the consumer and handles messages until Close is called. This method is blocking and
-// will return an error if the consumer fails prematurely. A nil error will be returned upon being
-// stopped by the Close method.
+// Start blocks until Close or the loss of the underlying subscription.
+// Dispatcher registration starts the same loop asynchronously.
 func (c *PullConsumer) Start() error {
 	if err := c.checkStart(); err != nil {
 		return err
 	}
+	return c.run()
+}
+
+func (c *PullConsumer) run() error {
 	defer close(c.closed)
 
 	ctx := logging.WithLogger(context.Background(), c.logger)
 
 	var wg sync.WaitGroup
 
-	// wait for handlers to finish
+	// Cancel active requests before waiting for the handlers to exit.
 	defer wg.Wait()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(ErrConsumerClosed)
 
-	// all messages are attached with this ctx, upon closing the consumer, we will cancel this ctx
-	// so that all pending messages are cancelled. This should cause any pending requests be
-	// cancelled (which also results in a nack) and the batch to be drained.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+	var nextWarning time.Time
 	for {
-		batch, err := c.natsConsumer.FetchBatch(FetchBatchSize, nats.MaxWait(c.sub.PullSubscription.FetchMaxWait))
-		if err != nil {
-			c.logger.Errorw("Failed to fetch messages", zap.Error(err), zap.String("consumer", c.sub.Name))
+		select {
+		case <-c.closing:
+			return nil
+		default:
 		}
-
-		if err := c.consumeMessages(ctx, batch, &wg); err != nil {
-			if errors.Is(err, io.EOF) {
+		c.subMu.RLock()
+		sub := c.sub
+		c.subMu.RUnlock()
+		batch, err := c.natsConsumer.FetchBatch(sub.PullSubscription.FetchBatchSize, nats.MaxWait(sub.PullSubscription.FetchMaxWait))
+		if err == nil {
+			if err := c.consumeMessages(ctx, batch, &wg); err != nil {
 				return nil
 			}
-
+			err = batch.Error()
+		}
+		if err == nil || errors.Is(err, nats.ErrTimeout) {
+			nextWarning = time.Time{}
+			continue
+		}
+		if errors.Is(err, nats.ErrConnectionClosed) || errors.Is(err, nats.ErrBadSubscription) {
 			return err
+		}
+		if time.Now().After(nextWarning) {
+			c.logger.Warnw("Failed to fetch messages", zap.Error(err), zap.String("consumer", sub.Name))
+			nextWarning = time.Now().Add(time.Minute)
+		}
+		select {
+		case <-c.closing:
+			return nil
+		case <-time.After(FetchMaxWaitDefault):
 		}
 	}
 }
 
-// consumeMessages consumes messages from the batch and forwards them to the queue. The enqueued
-// message includes a context which will cancel after the AckWait duration of the consumer.
-//
-// This method returns once the MessageBatch has been consumed, or upon a call to Consumer.Close.
-// Returning as a result of Consumer.Close results in an io.EOF error.
 func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBatch, wg *sync.WaitGroup) error {
 	for {
 		select {
@@ -191,13 +204,8 @@ func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBa
 			go func() {
 				defer wg.Done()
 				ctx := logging.WithLogger(ctx, c.logger.With(zap.String("msg_id", natsMsg.Header.Get(nats.MsgIdHdr))))
-				//msg := internal.NewMessage(ctx, natsMsg, c.natsConsumerInfo.Config.AckWait)
 
-				if err := c.handleMessage(ctx, natsMsg); err != nil {
-					// handleMessage only errors if the message cannot be finished, any other error
-					// is consumed by msg.Finish(err)
-					logging.FromContext(ctx).Errorw("failed to finish message", zap.Error(err))
-				}
+				c.handleMessage(ctx, natsMsg)
 			}()
 		case <-c.closing:
 			return io.EOF
@@ -206,36 +214,39 @@ func (c *PullConsumer) consumeMessages(ctx context.Context, batch nats.MessageBa
 }
 
 func (c *PullConsumer) UpdateSubscription(config *ChannelConfig, sub Subscription) {
-	// wait for any pending messages to be processed with the old subscription
 	c.subMu.Lock()
 	defer c.subMu.Unlock()
 
-	c.sub = sub
+	if sub.ackWait == 0 {
+		sub.ackWait = c.sub.ackWait
+		sub.renewalWindow = c.sub.renewalWindow
+	}
 	updatePullSubscriptionConfig(config, &sub)
+	c.sub = sub
 }
 
 func updatePullSubscriptionConfig(config *ChannelConfig, sub *Subscription) {
-	if sub.PullSubscription == nil {
-		sub.PullSubscription = &PullSubscription{}
+	pull := &PullSubscription{FetchBatchSize: FetchBatchSize, FetchMaxWait: FetchMaxWaitDefault}
+	if template := config.ConsumerConfigTemplate; template != nil {
+		if template.FetchBatchSize > 0 {
+			pull.FetchBatchSize = template.FetchBatchSize
+		}
+		if template.FetchMaxWait.Duration > 0 {
+			pull.FetchMaxWait = template.FetchMaxWait.Duration
+		}
 	}
-
-	sub.PullSubscription.FetchBatchSize = config.ConsumerConfigTemplate.FetchBatchSize
-	if config.ConsumerConfigTemplate.FetchBatchSize == 0 {
-		sub.PullSubscription.FetchBatchSize = FetchBatchSize
-	}
-
-	sub.PullSubscription.FetchMaxWait = config.ConsumerConfigTemplate.FetchMaxWait.Duration
-	if config.ConsumerConfigTemplate.FetchMaxWait.Duration == 0 {
-		sub.PullSubscription.FetchMaxWait = FetchMaxWaitDefault
-	}
+	sub.PullSubscription = pull
 }
 
-func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err error) {
-	// ensure that c.sub is not modified while we are handling a message
+func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) {
+	// In-flight requests keep their original destinations. Release the
+	// lock before HTTP I/O so updates can proceed across all channels.
 	c.subMu.RLock()
-	defer c.subMu.RUnlock()
+	sub := c.sub
+	c.subMu.RUnlock()
 
-	ctx, finish := context.WithTimeout(ctx, c.natsConsumerInfo.Config.AckWait)
+	ctx = jsutils.WithDeliveryContext(ctx, sub.ackWait, sub.renewalWindow)
+	ctx, finish := context.WithTimeout(ctx, sub.ackWait)
 	defer finish()
 
 	logger := logging.FromContext(ctx)
@@ -263,8 +274,8 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 		ctx,
 		eventingtracing.SubscriptionMessagingDestination(
 			types.NamespacedName{
-				Name:      c.sub.Name,
-				Namespace: c.sub.Namespace,
+				Name:      sub.Name,
+				Namespace: sub.Namespace,
 			},
 		),
 		"send",
@@ -272,7 +283,7 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 	ctx = observability.WithMinimalEventLabels(ctx, event)
 
 	ctx = tracing.ParseSpanContext(ctx, event)
-	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(c.sub.UID))
+	ctx, span := c.tracer.Start(ctx, jsmChannel+"-"+string(sub.UID))
 	defer func() {
 		if span.IsRecording() {
 			// add full event labels here so that they only populate the span, and not any metrics
@@ -289,12 +300,12 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 		c.dispatcher,
 		ctx,
 		message,
-		c.sub.Subscriber,
-		c.natsConsumerInfo.Config.AckWait,
+		sub.Subscriber,
+		sub.ackWait,
 		msg,
-		WithReply(c.sub.Reply),
-		WithDeadLetterSink(c.sub.DeadLetter),
-		WithRetryConfig(c.sub.RetryConfig),
+		WithReply(sub.Reply.DeepCopy()),
+		WithDeadLetterSink(sub.DeadLetter.DeepCopy()),
+		WithRetryConfig(sub.RetryConfig),
 		WithTransformers(&te),
 		WithHeader(additionalHeaders),
 	)
@@ -311,32 +322,27 @@ func (c *PullConsumer) handleMessage(ctx context.Context, msg *nats.Msg) (err er
 		logger.Errorw("failed to forward message to downstream subscriber",
 			zap.Error(err),
 			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
-
-		// let knative decide what to do with the message, if it wraps an Ack/Nack then that is what will happen,
-		// otherwise we will Terminate the message
-		return err
+		return
 	}
 
 	logger.Debugw("dispatched message to subscriber",
 		zap.Int("response_code", dispatchExecutionInfo.ResponseCode))
-
-	return nil
 }
 
 func (c *PullConsumer) Close() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
+	if !c.started {
+		return ErrConsumerClosed
+	}
 	close(c.closing)
-
 	<-c.closed
-
-	// allow reusing the consumer - not sure if this is required but adds negligible overhead.
 	c.started = false
-	c.closing = make(chan struct{})
-	c.closed = make(chan struct{})
-
-	return nil
+	if c.natsConsumer.IsDraining() || !c.natsConsumer.IsValid() {
+		return nil
+	}
+	return c.natsConsumer.Unsubscribe()
 }
 
 // checkStart ensures that the consumer is not already running and marks it as started.
@@ -344,6 +350,14 @@ func (c *PullConsumer) checkStart() error {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
 
+	select {
+	case <-c.closing:
+		return ErrConsumerClosed
+	default:
+	}
+	if !c.natsConsumer.IsValid() {
+		return ErrConsumerClosed
+	}
 	if c.started {
 		return errors.New("consumer already started")
 	}
