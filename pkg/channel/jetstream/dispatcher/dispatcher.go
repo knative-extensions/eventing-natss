@@ -269,6 +269,7 @@ func (d *Dispatcher) subscribe(ctx context.Context, config ChannelConfig, sub Su
 			sub:              sub,
 			dispatcher:       d.dispatcher,
 			channelNamespace: config.Namespace,
+			channelName:      config.Name,
 			logger:           logger,
 			ctx:              ctx,
 			natsConsumerInfo: info,
