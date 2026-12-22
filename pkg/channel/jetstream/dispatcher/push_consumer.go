@@ -173,10 +173,11 @@ func (c *PushConsumer) doHandle(ctx context.Context, msg *nats.Msg) {
 	)
 
 	if err != nil {
-		logger.Errorw("failed to forward message to downstream subscriber",
+		logger.Errorw("push dispatch failed",
 			zap.Error(err),
 			zap.Any("dispatch_resp_code", dispatchExecutionInfo.ResponseCode))
+		return
 	}
 
-	logger.Debug("message forwarded to downstream subscriber")
+	logger.Debug("push dispatch completed")
 }
