@@ -421,7 +421,31 @@ func TestMakeFilterService(t *testing.T) {
 	}
 }
 
+func TestFilterNATSSettingsEscapeKubeletExpansion(t *testing.T) {
+	env := makeFilterEnv(&FilterArgs{
+		Broker:         &eventingv1.Broker{},
+		NatsURL:        "nats://example/$$",
+		NatsConfigJSON: `{"url":"nats://example/$(BROKER_NAME)"}`,
+	})
+	want := map[string]string{
+		"NATS_URL":    "nats://example/$$$$",
+		"NATS_CONFIG": `{"url":"nats://example/$$(BROKER_NAME)"}`,
+	}
+	for _, v := range env {
+		if expected, found := want[v.Name]; found {
+			if v.Value != expected {
+				t.Errorf("%s = %q, want %q", v.Name, v.Value, expected)
+			}
+			delete(want, v.Name)
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing NATS settings: %v", want)
+	}
+}
+
 func TestMakeFilterEnvVars(t *testing.T) {
+	t.Setenv("SYSTEM_NAMESPACE", "knative-eventing")
 	broker := &eventingv1.Broker{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-broker",
@@ -435,18 +459,35 @@ func TestMakeFilterEnvVars(t *testing.T) {
 		ServiceAccountName: "test-sa",
 		StreamName:         "TEST_STREAM",
 		NatsURL:            "nats://nats:4222",
+		NatsConfigJSON:     `{"url":"tls://nats:4222","auth":{"credentialFile":{"secret":{"name":"credentials"}}}}`,
+		Template: &eventingv1alpha1.DeploymentTemplate{
+			Env: []corev1.EnvVar{
+				{Name: "SYSTEM_NAMESPACE", Value: "test-namespace"},
+				{Name: "NATS_CONFIG", Value: ""},
+				{Name: "CONSUMER_FETCH_BATCH_SIZE", Value: "50"},
+				{Name: "NATS_URL", ValueFrom: &corev1.EnvVarSource{
+					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
+				}},
+			},
+		},
 	}
 
 	deployment := MakeFilterDeployment(args)
 	container := deployment.Spec.Template.Spec.Containers[0]
 	envVars := container.Env
 
-	// Build a map for easy lookup
 	envMap := make(map[string]string)
 	for _, env := range envVars {
-		if env.Value != "" {
-			envMap[env.Name] = env.Value
+		if _, duplicate := envMap[env.Name]; duplicate {
+			t.Errorf("duplicate environment variable %s", env.Name)
 		}
+		envMap[env.Name] = env.Value
+	}
+	if got := envMap["SYSTEM_NAMESPACE"]; got != "knative-eventing" {
+		t.Errorf("SYSTEM_NAMESPACE = %q, want controller namespace", got)
+	}
+	if got := envMap["CONSUMER_FETCH_BATCH_SIZE"]; got != "50" {
+		t.Errorf("CONSUMER_FETCH_BATCH_SIZE = %q, want template value", got)
 	}
 
 	// Check required environment variables
@@ -464,6 +505,10 @@ func TestMakeFilterEnvVars(t *testing.T) {
 
 	if envMap["NATS_URL"] != "nats://nats:4222" {
 		t.Errorf("NATS_URL = %v, want nats://nats:4222", envMap["NATS_URL"])
+	}
+
+	if envMap["NATS_CONFIG"] != args.NatsConfigJSON {
+		t.Errorf("NATS_CONFIG = %v, want controller snapshot", envMap["NATS_CONFIG"])
 	}
 
 	if envMap["CONTAINER_NAME"] != FilterContainerName {

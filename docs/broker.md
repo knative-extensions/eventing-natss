@@ -209,25 +209,101 @@ data:
 
 ## Configuration
 
+### Configure NATS authentication and TLS
+
+The Broker controller, Trigger controller, ingress, and generated filters use
+the `eventing-nats` entry in `knative-eventing/config-nats-broker`. Filters
+receive the controller's startup snapshot and read the referenced Secrets
+from `knative-eventing`. The controller copies the URL and Secret references
+into each filter Deployment in the Broker namespace. Keep credentials out
+of the URL. Use `auth.credentialFile.secret` for NATS credentials.
+
+The filter runs as `natsjetstream-broker-dataplane` in the Broker namespace.
+The packaged ClusterRole grants this account cluster-wide Secret access.
+Only allow trusted workloads to use it.
+
+This example uses a NATS credential file, a client certificate for mTLS, and
+a custom root CA.
+
+```yaml
+data:
+  eventing-nats: |
+    url: tls://nats.nats-io.svc.cluster.local:4222
+    auth:
+      credentialFile:
+        secret:
+          name: nats-credentials
+          key: nats.creds
+      tls:
+        secret:
+          name: nats-client-tls
+    tls:
+      secret:
+        name: nats-root-ca
+    connOpts:
+      retryOnFailedConnect: true
+      maxReconnects: 5
+      reconnectWaitMilliseconds: 2000
+      reconnectJitterMilliseconds: 100
+      reconnectJitterTLSMilliseconds: 1000
+```
+
+The example keeps the retry settings shipped with the Broker. Generated
+filters now use the same five attempts per server as the controllers and
+ingress. Previously they used the NATS client's default of 60. Each retry
+round waits two seconds plus up to 100 ms of jitter (one second for TLS).
+Ingress returns HTTP 503 on `/readyz` while disconnected. If the filter
+runs out of retries, its liveness probe fails. With the generated probe
+settings, three failures ten seconds apart trigger a restart. Delivery on
+that replica can pause for another 20 to 30 seconds before restart begins.
+
+`retryOnFailedConnect` controls retries on initial connection. The other
+options apply to reconnects even when this flag is false. Omitted values use
+the NATS client defaults. Set `maxReconnects` to `-1` for unlimited attempts
+or `0` to drop a disconnected server from the pool. Other servers in the
+pool can still be tried. Repeated authorization failures can close the
+connection even with unlimited attempts.
+
+Use a Secret of type `kubernetes.io/tls` with `tls.crt` and `tls.key` for
+`auth.tls.secret`. The root CA Secret uses `ca.crt`. Configuring either
+a client certificate or a custom CA requires a TLS connection, even with
+a `nats://` URL. A missing Secret or key stops the filter from connecting.
+The filter never retries a failed snapshot using `NATS_URL` alone.
+
+You can also provide a base64-encoded PEM bundle in `tls.caBundle`. Use
+`tls.secret` for large bundles. The controller reports `NATSConfigTooLarge`
+on the Broker when the full `NATS_CONFIG` environment entry exceeds 128 KiB.
+
+Connection configuration and credentials are loaded at process startup. After
+changing the ConfigMap, restart the Broker controller and ingress; the restarted
+controller updates generated filter Pods with the same snapshot. After rotating
+a referenced Secret, restart those two system Deployments and every generated
+filter Deployment so all NATS clients move to the new credential revision
+together.
+
 ### Filter Environment Variables
 
 These variables set the **broker-wide defaults** for the filter deployment. All triggers in the same broker share these defaults unless they override them with per-trigger annotations (see below).
 
-| Variable                    | Description                                                | Default  |
-| --------------------------- | ---------------------------------------------------------- | -------- |
-| `NATS_URL`                  | NATS server URL                                            | Required |
-| `POD_NAME`                  | Pod name for identification                                | Required |
-| `CONTAINER_NAME`            | Container name for identification                          | Required |
-| `CONSUMER_FETCH_BATCH_SIZE` | Number of messages to fetch per batch                      | `10`     |
-| `CONSUMER_FETCH_TIMEOUT`    | How long a fetch waits for messages before returning empty | `200ms`  |
-| `CONSUMER_MAX_CONCURRENCY`  | Maximum concurrent in-flight HTTP dispatches per trigger   | `20`     |
+| Variable                    | Description                                                         | Default                              |
+| --------------------------- | ------------------------------------------------------------------- | ------------------------------------ |
+| `NATS_CONFIG`               | NATS connection configuration that takes precedence over `NATS_URL` | Set on generated filters             |
+| `NATS_URL`                  | Legacy fallback. An empty value selects the default NATS Service.  | Required when `NATS_CONFIG` is unset |
+| `POD_NAME`                  | Pod name for identification                                         | Required                             |
+| `CONTAINER_NAME`            | Container name for identification                                   | Required                             |
+| `CONSUMER_FETCH_BATCH_SIZE` | Number of messages to fetch per batch                               | `10`                                 |
+| `CONSUMER_FETCH_TIMEOUT`    | How long a fetch waits for messages before returning empty          | `200ms`                              |
+| `CONSUMER_MAX_CONCURRENCY`  | Maximum concurrent in-flight HTTP dispatches per trigger            | `20`                                 |
 
 ### Configuring a Broker with a NatsJetStreamBrokerConfig
 
 To configure a Broker, create a `NatsJetStreamBrokerConfig` resource and
 reference it from the Broker's `spec.config`.
-Its `spec` covers the JetStream `stream` settings and the `filter` deployment,
-whose `env` entries become environment variables on the filter.
+Its `spec` covers the JetStream `stream` settings and the `filter` deployment.
+Use `spec.filter.env` to set consumer options for this Broker. The controller
+ignores entries named `NATS_CONFIG`, `NATS_URL`, or `SYSTEM_NAMESPACE` and
+reports a `FilterEnvIgnored` warning on the Broker. The filter uses the
+controller's NATS settings and Secret namespace.
 
 ```yaml
 apiVersion: eventing.knative.dev/v1alpha1

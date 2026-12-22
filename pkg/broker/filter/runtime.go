@@ -46,7 +46,6 @@ type consumerShutdowner interface {
 
 type natsConnection interface {
 	Status() nats.Status
-	StatusChanged(statuses ...nats.Status) chan nats.Status
 	Drain() error
 	Close()
 }
@@ -64,6 +63,10 @@ type Runtime struct {
 	consumer consumerShutdowner
 	conn     natsConnection
 	attached chan struct{}
+	// Status can block on the NATS dial lock. Liveness only needs to
+	// remember the terminal CLOSED transition, which happens once.
+	checkingStatus atomic.Bool
+	closed         atomic.Bool
 
 	// done is closed after consumer and NATS shutdown have completed or timed out.
 	done chan struct{}
@@ -131,12 +134,32 @@ func (r *Runtime) LivenessHandler() http.HandlerFunc {
 			return
 		}
 
-		if conn := r.attachedConn(); conn != nil && conn.Status() == nats.CLOSED {
+		if conn := r.attachedConn(); conn != nil && r.connectionClosed(conn) {
 			http.Error(w, "NATS connection is closed", http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	}
+}
+
+// JetStream Fetch can remove other StatusChanged listeners in nats.go.
+// Read the actual status, but allow at most one check to wait on a dial
+// and never hold up the liveness probe for the full dial timeout.
+func (r *Runtime) connectionClosed(conn natsConnection) bool {
+	if r.closed.Load() || !r.checkingStatus.CompareAndSwap(false, true) {
+		return r.closed.Load()
+	}
+	done := make(chan struct{})
+	go func() {
+		r.closed.Store(conn.Status() == nats.CLOSED)
+		r.checkingStatus.Store(false)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+	}
+	return r.closed.Load()
 }
 
 // Shutdown is idempotent. The first caller starts shutdown and its context
@@ -181,9 +204,6 @@ func reserveDeadline(ctx context.Context, reserve time.Duration) (context.Contex
 }
 
 func drainNATS(ctx context.Context, conn natsConnection) error {
-	// Register before draining so the CLOSED transition that ends the drain
-	// cannot be missed.
-	closed := conn.StatusChanged(nats.CLOSED)
 	if err := conn.Drain(); err != nil {
 		if errors.Is(err, nats.ErrConnectionClosed) {
 			return nil
@@ -192,14 +212,19 @@ func drainNATS(ctx context.Context, conn natsConnection) error {
 		return err
 	}
 
-	select {
-	case <-closed:
-		return nil
-	case <-ctx.Done():
-		if conn.Status() == nats.CLOSED {
-			return nil
+	// A final Fetch can unregister a CLOSED listener as the drain starts.
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for conn.Status() != nats.CLOSED {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			if conn.Status() == nats.CLOSED {
+				return nil
+			}
+			conn.Close()
+			return ctx.Err()
 		}
-		conn.Close()
-		return ctx.Err()
 	}
+	return nil
 }

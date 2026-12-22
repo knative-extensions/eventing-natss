@@ -77,12 +77,11 @@ func NewController(ctx context.Context, _ configmap.Watcher) *controller.Impl {
 		logger.Fatalw("Failed to create JetStream context", zap.Error(err))
 	}
 
-	logger.Info("Connected to JetStream")
-
 	// Create the shared ingress handler
 	handler := NewHandler(HandlerConfig{
 		Logger:    logger,
 		JetStream: js,
+		NATSConn:  natsConn,
 	})
 
 	// Get ConfigMap informer for watching contract changes

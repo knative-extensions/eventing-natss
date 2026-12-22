@@ -17,6 +17,8 @@ limitations under the License.
 package resources
 
 import (
+	"strings"
+
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +46,7 @@ type FilterArgs struct {
 	ServiceAccountName string
 	StreamName         string
 	NatsURL            string
+	NatsConfigJSON     string
 	Template           *eventingv1alpha1.DeploymentTemplate
 }
 
@@ -177,6 +180,11 @@ func MakeFilterService(broker *eventingv1.Broker) *corev1.Service {
 	}
 }
 
+// IsControllerNATSEnv reports whether the controller owns this filter setting.
+func IsControllerNATSEnv(name string) bool {
+	return name == "NATS_CONFIG" || name == "NATS_URL" || name == system.NamespaceEnvKey
+}
+
 func makeFilterEnv(args *FilterArgs) []corev1.EnvVar {
 	env := []corev1.EnvVar{
 		{
@@ -196,8 +204,16 @@ func makeFilterEnv(args *FilterArgs) []corev1.EnvVar {
 			Value: args.StreamName,
 		},
 		{
+			// Escape literal dollars in both settings before kubelet expands environment references.
 			Name:  "NATS_URL",
-			Value: args.NatsURL,
+			Value: strings.ReplaceAll(args.NatsURL, "$", "$$"),
+		},
+		{
+			// NATS_CONFIG is the controller's startup snapshot of the full
+			// non-secret connection configuration. NATS_URL remains for rolling
+			// downgrade compatibility; new filters give NATS_CONFIG precedence.
+			Name:  "NATS_CONFIG",
+			Value: strings.ReplaceAll(args.NatsConfigJSON, "$", "$$"),
 		},
 		{
 			Name:  "METRICS_DOMAIN",
@@ -225,9 +241,13 @@ func makeFilterEnv(args *FilterArgs) []corev1.EnvVar {
 		},
 	}
 
-	// Append additional env vars from template (e.g., CONSUMER_FETCH_BATCH_SIZE, CONSUMER_FETCH_TIMEOUT)
-	if args.Template != nil && len(args.Template.Env) > 0 {
-		env = append(env, args.Template.Env...)
+	if args.Template != nil {
+		for _, variable := range args.Template.Env {
+			if IsControllerNATSEnv(variable.Name) {
+				continue
+			}
+			env = append(env, variable)
+		}
 	}
 
 	return env

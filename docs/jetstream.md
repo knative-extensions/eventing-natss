@@ -98,20 +98,23 @@ data:
             secret:
                 name: ""            # a secret matching the shape as the type "kubernetes.io/tls" to be used for 
                                     # mTLS connections.
-    tls:                            # this object should only be defined when mTLS is not required (configured via 
-                                    # `.auth.tls`) but server verification is. N.B. this is also only required if
-                                    # the server isn't using a certificate chain which already exists in the 
-                                    # truststore.
+    tls:                            # custom root CA for verifying the NATS server
         caBundle: ""                # caBundle is a base64 PEM encoded CA certificate chain
         secret:
             name: ""                # a secret containing a `ca.crt` entry.
     connOpts:
       retryOnFailedConnect: true           # should it reconnect on failed connection
       maxReconnects: 50                    # max reconnect attempts
-      reconnectWait: 2000                  # delay between reconnect attempts
+      reconnectWaitMilliseconds: 2000      # delay between reconnect attempts
       reconnectJitterMilliseconds: 100     # upper bound of a random delay added ReconnectWait
       reconnectJitterTLSMilliseconds: 1000 # upper bound of a random delay added ReconnectWait
 ```
+
+The dispatcher uses `connOpts` for reconnects even when
+`retryOnFailedConnect` is false. That flag controls only the initial
+connection. The example allows 50 attempts per server with a two-second
+wait plus jitter between rounds. When NATS closes the connection after
+exhausting its retries, the dispatcher exits so Kubernetes can restart it.
 
 ## JetStream integration
 
@@ -125,6 +128,10 @@ for [Dispatcher Configuration](#Dispatcher configuration):
 - Unsecured NATS clusters (i.e. for usage within private networks)
 - Secured NATS clusters with a Credentials File (https://docs.nats.io/developing-with-nats/security/creds)
 - TLS-enabled clusters (https://docs.nats.io/developing-with-nats/security/tls)
+
+Setting `auth.tls.secret`, `tls.secret`, or `tls.caBundle` requires TLS even
+when the URL starts with `nats://`. Dispatchers with these settings can no
+longer connect to a server that supports only plaintext.
 
 All `NatsJetStreamChannel` resources managed by a dispatcher will inherit the same security configuration. If you wish
 for different channels use separate credentials then they must exist in different namespaces and scoped to that

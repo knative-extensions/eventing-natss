@@ -18,15 +18,21 @@ package filter
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/kelseyhightower/envconfig"
+	"github.com/nats-io/nats.go"
 	"go.uber.org/zap"
+	"k8s.io/client-go/tools/cache"
 
+	kubeclient "knative.dev/pkg/client/injection/kube/client"
 	"knative.dev/pkg/configmap"
 	"knative.dev/pkg/controller"
 	"knative.dev/pkg/logging"
+	"knative.dev/pkg/system"
 
+	eventingv1 "knative.dev/eventing/pkg/apis/eventing/v1"
 	brokerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/broker"
 	triggerinformer "knative.dev/eventing/pkg/client/injection/informers/eventing/v1/trigger"
 
@@ -36,7 +42,8 @@ import (
 type envConfig struct {
 	PodName        string        `envconfig:"POD_NAME" required:"true"`
 	ContainerName  string        `envconfig:"CONTAINER_NAME" required:"true"`
-	NatsURL        string        `envconfig:"NATS_URL" required:"true"`
+	NatsURL        *string       `envconfig:"NATS_URL"`
+	NatsConfig     string        `envconfig:"NATS_CONFIG"`
 	FetchBatchSize int           `envconfig:"CONSUMER_FETCH_BATCH_SIZE" default:"0"`
 	FetchTimeout   time.Duration `envconfig:"CONSUMER_FETCH_TIMEOUT" default:"0"`
 	MaxConcurrency int           `envconfig:"CONSUMER_MAX_CONCURRENCY" default:"0"`
@@ -56,8 +63,7 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 		logger.Fatalw("Failed to configure Broker scope", zap.Error(err))
 	}
 
-	// Create NATS connection using URL from environment variable
-	natsConn, err := commonnats.NewNatsConnFromURL(ctx, env.NatsURL)
+	natsConn, err := connectFilterNATS(ctx, env)
 	if err != nil {
 		logger.Fatalw("Failed to create NATS connection", zap.Error(err))
 	}
@@ -101,6 +107,49 @@ func (r *Runtime) NewController(ctx context.Context, _ configmap.Watcher) *contr
 	// so the previous subscription is removed.
 	triggerInformer.Informer().AddEventHandler(controller.HandleAll(impl.Enqueue))
 
+	// A Trigger skipped while its Broker was unready may never change again.
+	brokerInformer.Informer().AddEventHandler(scope.brokerReadyHandler(func() {
+		impl.FilteredGlobalResync(func(obj any) bool {
+			trigger, ok := obj.(*eventingv1.Trigger)
+			return ok && scope.owns(trigger)
+		}, triggerInformer.Informer())
+	}))
+
 	logger.Info("Filter controller initialized")
 	return impl
+}
+
+func (s BrokerScope) brokerReadyHandler(resync func()) cache.ResourceEventHandler {
+	return cache.FilteringResourceEventHandler{
+		FilterFunc: func(obj any) bool {
+			b, ok := obj.(*eventingv1.Broker)
+			return ok && b.Namespace == s.Namespace && b.Name == s.Name && b.IsReady()
+		},
+		Handler: cache.ResourceEventHandlerFuncs{AddFunc: func(any) { resync() }},
+	}
+}
+
+func connectFilterNATS(ctx context.Context, env *envConfig) (*nats.Conn, error) {
+	// Preserve the public URL-only controller contract for manually managed
+	// filters. This path intentionally needs no Kubernetes Secret client.
+	if env.NatsConfig == "" {
+		if env.NatsURL == nil {
+			return nil, fmt.Errorf("one of NATS_CONFIG or NATS_URL is required")
+		}
+		return commonnats.NewNatsConnFromURL(ctx, *env.NatsURL)
+	}
+
+	config, err := commonnats.ParseEventingNatsConfig(env.NatsConfig)
+	if err != nil {
+		return nil, err
+	}
+	// The informer scope is the Broker namespace. NATS Secrets belong to the system namespace.
+	secrets := kubeclient.Get(ctx).CoreV1().Secrets(system.Namespace())
+	logger := logging.FromContext(ctx)
+	return commonnats.NewNatsConnWithSecrets(ctx, config, secrets,
+		nats.Name("natsjs broker filter"),
+		nats.ClosedHandler(func(conn *nats.Conn) {
+			logger.Errorw("NATS connection closed unexpectedly", zap.Error(conn.LastError()))
+		}),
+	)
 }
